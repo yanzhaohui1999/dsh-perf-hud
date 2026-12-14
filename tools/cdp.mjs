@@ -94,6 +94,38 @@ export async function withPage(options, run) {
 			return out.result.value;
 		};
 		/**
+		 * 空 profile 的首次启动会弹预览说明 / 登录引导;它们是 modal,会把快捷键
+		 * 和真实输入都挡住。验收器要能在隔离 profile 上也跑,所以 HUD 出来后
+		 * 先关掉这些引导(关闭按钮,或"继续");没有引导的已有 profile 里
+		 * 多等几轮空窗就退出。
+		 */
+		const dismissFirstRun = async () => {
+			let emptyRounds = 0;
+			for (let round = 0; round < 16 && emptyRounds < 4; round += 1) {
+				let closed = false;
+				try {
+					closed = await evaluate(`(() => {
+						const dialog = document.querySelector('[role=dialog]');
+						if (dialog === null) return false;
+						const buttons = [...dialog.querySelectorAll('button')];
+						const target = buttons.find((button) => ['关闭', 'Close'].includes(button.getAttribute('aria-label')))
+							?? buttons.find((button) => /^(继续|稍后配置|Continue)$/.test(button.innerText.trim()))
+							?? buttons[0];
+						if (target === undefined) return false;
+						target.click();
+						return true;
+					})()`) === true;
+				} catch { /* 页面正在换,下一轮再看 */ }
+				if (closed) {
+					emptyRounds = 0;
+					await sleep(800);
+				} else {
+					emptyRounds += 1;
+					await sleep(600);
+				}
+			}
+		};
+		/**
 		 * 等 HUD 挂上、面板渲染出来(首次加载要跑完 web boot)。
 		 * ⚠️ 判据是**根节点存在且文本非空**,不是"文本里含『性能 HUD』":子页标题现在只写视图名
 		 * (品牌名进了悬停),而 profile 里落盘的视图是滚动的 —— 认文案的写法会在"上次停在开发者详情"
@@ -110,7 +142,10 @@ export async function withPage(options, run) {
 						const node = document.getElementById('dsh-perf-hud-root');
 						return node !== null && node.innerText.trim() !== '';
 					})()`);
-					if (ready === true) return true;
+					if (ready === true) {
+						await dismissFirstRun();
+						return true;
+					}
 				} catch { /* 文档还在换 */ }
 			}
 			throw new Error(`${tries * 0.5} 秒内没看到 HUD 面板:boot 失败,或槽位条目被外壳停用`);

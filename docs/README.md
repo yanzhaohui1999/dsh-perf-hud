@@ -51,6 +51,7 @@
 | [plans/2026-11-08-v1-release-acceptance.md](plans/2026-11-08-v1-release-acceptance.md) | **1.0.0 发布验收**:发布门前置、763 条断言、真 0.9.0 兼容夹具、五个真页面验收器与本地 tag |
 | [plans/2026-11-07-v1-acceptance.md](plans/2026-11-07-v1-acceptance.md) | 1.0 验收档案:五个真页面验收器与离线门禁的实测输出(按 DSH 版本记录) |
 | [plans/2026-11-07-a3-open-cost.md](plans/2026-11-07-a3-open-cost.md) | A3:会话体积 → 打开耗时曲线(6 点 × 3 次实测 + 最小复现) |
+| [plans/2026-12-14-dsh-0.3-v1-acceptance.md](plans/2026-12-14-dsh-0.3-v1-acceptance.md) | DSH 0.3.0-rc.2 兼容验收:隔离 profile 五个真页面验收器全绿、快捷键冲突迁移与机器标记 |
 
 ---
 

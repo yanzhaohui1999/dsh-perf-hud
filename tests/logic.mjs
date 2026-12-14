@@ -698,7 +698,8 @@ process.exitCode = failed === 0 ? 0 : 1;
 	// 快捷键:可选注入(服务不在也不影响加载);Linux Web 不支持这个组合,不硬塞默认绑定
 	check('快捷键走 ctx.shortcuts 可选注入,只声明 macOS / Windows 的默认绑定',
 		/ctx\.inject\(\['shortcuts'\]/.test(source) && /state\.ui\.toggleHud = toggle/.test(renderSource)
-		&& /'web:macos': \{ code: 'KeyU'/.test(source) && /'web:linux'/.test(source) === false, true);
+		&& /'web:macos': \{ code: 'KeyU', modifiers: \['primary', 'alt'\]/.test(source)
+		&& !/'web:linux'/.test(source), true);
 
 	// P0-1:任何 fetch 都必须带 signal(或经 fetchTextWithin / fetchJsonWithin)。
 	// 只对代码行做检查:注释里的 `fetch()` 不是调用;helper 自己那一处带 signal: controller.signal。

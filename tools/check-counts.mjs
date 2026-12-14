@@ -24,6 +24,12 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 
+const argv = process.argv.slice(2);
+const opt = (name, fallback) => {
+	const hit = argv.find((row) => row.startsWith(`--${name}=`));
+	return hit === undefined ? fallback : hit.slice(name.length + 3);
+};
+
 /**
  * 词典的键名:面板正文里出现任何一个,就说明它少了词条、界面上印出了 key(实测踩过 7 个)。
  * ⚠️ 必须**求出真对象**再取键:词典里一行常常有**多个**键(`title: '…', off: '…', turnOn: '…',`),
@@ -88,7 +94,7 @@ const clickBack = (evaluate) => evaluate(`(() => {
 })()`);
 const hasAria = (evaluate, label) => evaluate(`[...document.querySelectorAll('#dsh-perf-hud-root button')].some((node) => (node.getAttribute('aria-label') ?? '') === ${JSON.stringify(label)})`);
 
-await withPage({}, async ({ evaluate, reload, waitForHud }) => {
+await withPage({ url: opt('url', undefined), port: Number(opt('port', '9373')) }, async ({ evaluate, reload, waitForHud }) => {
 	await waitForHud();
 	// 其它验收器 / 用户可能把 HUD 留在折叠态或非主界面;这里先归一,再重载。
 	await evaluate(`(() => {

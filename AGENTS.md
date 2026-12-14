@@ -217,7 +217,7 @@ scope 用固定这几个:`client` / `host` / `attribution` / `panel` / `isolatio
 - **插桩必须可还原**:包装 `setTimeout/setInterval/rAF` 与 `appendChild/insertBefore/setAttribute` 时保存原生引用,只在"当前仍是我们那个 wrapper"时才写回(避免踩掉别人的包装)。
 - **异步读取统一走 `fetchTextWithin` / `fetchJsonWithin`**(各自有命名 deadline;`stop()` abort 当前代;失败只写 `timeout` / `cancelled`)。源码里的 `fetch(` 必须带 `signal:`,有静态断言;不许再出现裸 fetch。→ deadline 数值见 [面板读数口径](docs/reading-panel.md) §7.1。
 - **缓存有上限**:sourcemap 分段表只留最近 `MAP_CACHE_MAX`(8)个 rev,写满配额时先淘汰可重建的 map;内存 `bundleMaps` 同样走 LRU,别让一次长会话把旧 rev 全留住。
-- **快捷键只走 `ctx.shortcuts` 可选注入**:macOS / Windows 绑 `Cmd/Ctrl+Shift+U`;Linux Web 的平台白名单不允许这个组合,不硬塞默认绑定。收起/展开**不抢焦点** —— 外壳在键盘命令之后会把焦点还给输入框,跟它抢只会让用户丢焦点。
+- **快捷键只走 `ctx.shortcuts` 可选注入**:macOS / Windows 绑 `Cmd/Ctrl+Alt+U`(DSH 0.3 起 `Cmd/Ctrl+Shift+U` 归 `session.toggleRead`,默认值冲突会让 `ui-workspace` 激活失败);Linux Web 的平台白名单不允许这个组合,不硬塞默认绑定。收起/展开**不抢焦点** —— 外壳在键盘命令之后会把焦点还给输入框,跟它抢只会让用户丢焦点。
 - **改 `client.js` 一律用带锚点的小批次**:一次替换一个可唯一匹配的片段,失败即整批作废 —— 本项目有**两次**"整段替换吞掉相邻声明"的事故([死路](docs/dead-ends.md) 第 7 条)。
 
 ---

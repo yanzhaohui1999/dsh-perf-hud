@@ -2,6 +2,25 @@
 
 本项目遵循 [Conventional Commits](https://www.conventionalcommits.org/),版本号遵循 SemVer。
 
+## [1.1.1] - 2026-12-14
+
+### 修复
+
+- **适配 DSH 0.3.0-rc.2**:`engines.dsh` 与三个 `@deepseek-ai/dsh-*` peer 的上界由 `<0.3.0-0` 扩到 `<0.4.0-0`;
+  `dsh.compatibility.dshReleases` 加 `0.3.0-rc.2: compatible`。React / ReactDOM peer 改为
+  `^18.3.1 || ^19.3.1`(DSH 0.3 客户端运行 React 19.3.1,0.2.x 仍运行 React 18)。
+- **快捷键默认值冲突**:DSH 0.3 把 `Cmd/Ctrl+Shift+U` 给了 `session.toggleRead`,旧的
+  `perf-hud.toggle` 默认值注册时抛 `Conflicting shortcut defaults`,连带 `ui-workspace`
+  整条激活失败(浏览器控制台 `web boot: 2 required entries did not activate`)。改为
+  `Cmd/Ctrl+Alt+U`(仍是 `KeyU`,`primary+alt`),Linux Web 仍不绑默认值。
+- **真页面验收器支持隔离 profile**:共用 `tools/cdp.mjs` 在 HUD 出来后自动关掉首次启动的
+  预览说明 / 登录引导;`check-incident` / `check-counts` 支持 `--url=`;`check-panel` 的
+  快捷键等待调到 500ms。验收档案见 [2026-12-14-dsh-0.3-v1-acceptance.md](docs/plans/2026-12-14-dsh-0.3-v1-acceptance.md)。
+
+### 测试
+
+- 离线断言总数不变(**943**);真页面五个验收器在隔离 profile(DSH 0.3.0-rc.2,端口 3217)上全绿。
+
 ## [1.1.0] - 2026-11-15
 
 ### 新增

@@ -79,17 +79,19 @@ await withPage({ port: Number(opt('port', '9370')), url: opt('url', undefined), 
 	// macOS / Windows 的快捷键:真的发一次物理键,断言折叠态翻转,再翻回来。
 	// Linux Web 平台白名单不允许这个组合,不在这里测(客户端也没绑)。
 	if (process.platform === 'darwin' || process.platform === 'win32') {
-		const modifiers = process.platform === 'darwin' ? 12 : 10;   // meta+shift / ctrl+shift
+		const modifiers = process.platform === 'darwin' ? 5 : 3;   // meta+alt / ctrl+alt
 		const press = async () => {
 			await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'u', code: 'KeyU', windowsVirtualKeyCode: 85, nativeVirtualKeyCode: 85, modifiers });
 			await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'u', code: 'KeyU', windowsVirtualKeyCode: 85, nativeVirtualKeyCode: 85, modifiers });
-			await new Promise((resolve) => setTimeout(resolve, 250));
+			// 0.3 的快捷键分发要走 ui-workspace / shortcuts 两层,250ms 时第二次
+			// 按键会读到还没落盘的折叠态(实测 toggled=true 后 back 仍是 true)。
+			await new Promise((resolve) => setTimeout(resolve, 500));
 		};
 		const collapsed = () => page.evaluate(`localStorage.getItem('dsh-perf-hud:collapsed') === '1'`);
 		const before = await collapsed();
 		await press();
 		const toggled = await collapsed();
-		check('快捷键 Cmd/Ctrl+Shift+U 切换折叠态', toggled !== before, JSON.stringify({ before, toggled }));
+		check('快捷键 Cmd/Ctrl+Alt+U 切换折叠态', toggled !== before, JSON.stringify({ before, toggled }));
 		await press();
 		const back = await collapsed();
 		check('快捷键再按一次回到原状态', back === before, JSON.stringify({ before, back }));

@@ -6080,10 +6080,12 @@ window.__ModuleLoader__.load({
 					label: () => translate('shortcutToggle'),
 					aliases: ['perf', 'hud', 'fps'],
 					// Linux Web 的快捷键只允许极少数组合,不硬塞一个不可用的绑定;
-					// macOS / Windows 用 Cmd/Ctrl+Shift+U(KeyH 等被平台保留,不能占用)。
+					// macOS / Windows 用 Cmd/Ctrl+Alt+U。DSH 0.3 起 Cmd/Ctrl+Shift+U
+					// 归 session.toggleRead,快捷键默认值冲突会让 ui-workspace 整条
+					// 激活失败(实测 0.3.0-rc.2:web boot: 2 required entries did not activate)。
 					defaults: {
-						'web:macos': { code: 'KeyU', modifiers: ['primary', 'shift'] },
-						'web:windows': { code: 'KeyU', modifiers: ['primary', 'shift'] },
+						'web:macos': { code: 'KeyU', modifiers: ['primary', 'alt'] },
+						'web:windows': { code: 'KeyU', modifiers: ['primary', 'alt'] },
 					},
 					regions: ['page', 'editable', 'terminal'],
 					modals: [],

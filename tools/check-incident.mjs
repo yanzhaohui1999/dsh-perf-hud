@@ -20,6 +20,12 @@
  */
 import { withPage } from './cdp.mjs';
 
+const argv = process.argv.slice(2);
+const opt = (name, fallback) => {
+	const hit = argv.find((row) => row.startsWith(`--${name}=`));
+	return hit === undefined ? fallback : hit.slice(name.length + 3);
+};
+
 let failed = 0;
 const check = (name, ok, detail = '') => {
 	if (ok !== true) failed += 1;
@@ -48,7 +54,7 @@ const errors = (page) => page.evaluate(`window.__perfHud.snapshot().errors`);
 
 const frameCount = (page) => page.evaluate(`document.querySelectorAll('#dsh-perf-hud-root svg[viewBox="0 0 240 24"] rect').length`);
 
-await withPage({ port: Number(process.env.PORT ?? 9371) }, async (page) => {
+await withPage({ port: Number(process.env.PORT ?? 9371), url: opt('url', undefined) }, async (page) => {
 	await page.waitForHud();
 	check('HUD 挂上且面板渲染出来', true);
 

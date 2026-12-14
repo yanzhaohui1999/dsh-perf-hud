@@ -14,3 +14,4 @@
 | [2026-11-08-v1-release-acceptance.md](2026-11-08-v1-release-acceptance.md) | **1.0.0 发布验收**:发布门三项前置、离线门禁 763 条、真 0.9.0 兼容夹具、五个真页面验收器、`npm pack` 38 个文件与本地 tag |
 | [2026-11-07-v1-acceptance.md](2026-11-07-v1-acceptance.md) | 1.0 验收档案:离线门禁与五个真页面验收器在 DSH `0.2.1-rc.3` 上的实际输出、每个声明版本的机器标记、契约冻结与向后兼容的复核命令 |
 | [2026-11-07-a3-open-cost.md](2026-11-07-a3-open-cost.md) | A3 会话体积 → 打开耗时曲线:6 点 × 3 次实测、分段口径、最小复现与只读边界(`tools/measure-open-cost.mjs`) |
+| [2026-12-14-dsh-0.3-v1-acceptance.md](2026-12-14-dsh-0.3-v1-acceptance.md) | DSH 0.3.0-rc.2 兼容验收:隔离 profile 五个真页面验收器全绿、快捷键默认值冲突迁移、兼容矩阵机器标记 |

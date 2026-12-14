@@ -25,15 +25,16 @@ Docs are maintained in Chinese — [README.md](https://github.com/yanzhaohui1999
 
 Only versions where all **five real-page verifiers** passed on a local `dsh web` are listed. Since 1.0,
 `package.json#dsh.compatibility.dshReleases` is a release-process ledger, **not a runtime compatibility contract** (DSH does not read it at runtime). It is checked against the machine markers in the
-[1.0 acceptance archive](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/docs/plans/2026-11-07-v1-acceptance.md) by `npm run pack:check`; a declared but never
+`docs/plans/*-v1-acceptance.md` archives by `npm run pack:check`; a declared but never
 run version fails the gate.
 
 | DSH | Verified | Five real-page verifiers |
 |---|---|---|
+| `0.3.0-rc.2` | 2026-12-14 | all green (isolated profile) |
 | `0.2.1-rc.3` | 2026-11-07 | all green |
 | `0.2.1-rc.1` | 2026-10-19 ~ 11-04 | all green |
 
-`engines.dsh` is wider (`>=0.2.0-rc.2 <0.3.0-0`): that is the "it loads" boundary, not "we ran on it".
+`engines.dsh` is wider (`>=0.2.0-rc.2 <0.4.0-0`): that is the "it loads" boundary, not "we ran on it".
 
 ## Why this exists
 
@@ -64,7 +65,7 @@ Full document map: [docs/README.md](https://github.com/yanzhaohui1999/dsh-perf-h
 Split with the built-in DSH **developer tools**: they are the foreground microscope (breakpoints / host console /
 network / Cordis tree / host CPU) and expose **no rendering trace or frame data**; this plugin is the always-on
 recorder (how slow that stall was, who, can it be replayed). The `devtools-trace` gap in the pack stays honestly
-reported. Shortcut `Cmd/Ctrl+Shift+U` toggles the panel (macOS / Windows; not bound on Linux Web).
+reported. Shortcut `Cmd/Ctrl+Alt+U` toggles the panel (macOS / Windows; not bound on Linux Web).
 
 ## Three modes
 

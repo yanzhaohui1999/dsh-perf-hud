@@ -26,14 +26,15 @@ dsh plugin --profile web add dsh-perf-hud
 
 只列**在本机真跑过五个真页面验收器**的版本。
 
-⚠️ `package.json#dsh.compatibility.dshReleases` **不是运行时兼容契约**:DSH 0.2.1-rc.3 启动与运行都不读它,它只服务发布流程 —— 1.0 起"声明即已验证",`npm run pack:check` 逐条对着 [1.0 验收档案](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/docs/plans/2026-11-07-v1-acceptance.md) 的机器标记核,声明了却没跑过的版本会红。宿主真正读的安装门槛是 `engines.dsh`。
+⚠️ `package.json#dsh.compatibility.dshReleases` **不是运行时兼容契约**:DSH 启动与运行都不读它,它只服务发布流程 —— 1.0 起"声明即已验证",`npm run pack:check` 逐条对着 `docs/plans/*-v1-acceptance.md` 的机器标记核,声明了却没跑过的版本会红。宿主真正读的安装门槛是 `engines.dsh`。
 
 | DSH | 验收时间 | 五个真页面验收器 |
 |---|---|---|
+| `0.3.0-rc.2` | 2026-12-14 | 全绿（隔离 profile） |
 | `0.2.1-rc.3` | 2026-11-07 | 全绿 |
 | `0.2.1-rc.1` | 2026-10-19 ~ 11-04 | 全绿 |
 
-`engines.dsh` 的范围更宽(`>=0.2.0-rc.2 <0.3.0-0`)—— 那是"装上不会崩"的边界,不等于"这一版我们跑过"。
+`engines.dsh` 的范围更宽(`>=0.2.0-rc.2 <0.4.0-0`)—— 那是"装上不会崩"的边界,不等于"这一版我们跑过"。
 
 **先看这里:你是哪类读者**
 
@@ -68,7 +69,7 @@ v1.1.0,已发布。主体不是仪表盘,而是**行车记录仪**:默认零插�
 | 是插件的问题还是宿主 / 链路? | 宿主 event-loop p50/p99/max + 链路 RTT / 吞吐,附判色与「链路已排除」结论 |
 | 关掉某个插件到底有没有用? | 隔离实验(`__perfHud.experiment()`,控制台;不给默认入口) |
 
-与 DSH 自带**开发者工具**的分工:它是前台显微镜(断点 / Host console / 网络 / Cordis 树 / Host CPU),**不给页面渲染 trace 与帧数据**;本插件是常开记录器(刚刚那一下多慢、是谁、能不能复盘)。两边不互相依赖,事故包里的 `devtools-trace` 缺失照实保留。快捷键 `Cmd/Ctrl+Shift+U` 展开/收起(macOS / Windows;Linux Web 未绑定)。
+与 DSH 自带**开发者工具**的分工:它是前台显微镜(断点 / Host console / 网络 / Cordis 树 / Host CPU),**不给页面渲染 trace 与帧数据**;本插件是常开记录器(刚刚那一下多慢、是谁、能不能复盘)。两边不互相依赖,事故包里的 `devtools-trace` 缺失照实保留。快捷键 `Cmd/Ctrl+Alt+U` 展开/收起(macOS / Windows;Linux Web 未绑定)。
 
 ### 三种模式
 
