@@ -2,6 +2,23 @@
 
 本项目遵循 [Conventional Commits](https://www.conventionalcommits.org/),版本号遵循 SemVer。
 
+## [2.1.0] - 2026-12-27
+
+### 新增
+
+- **全量分相自计时与超预算降频闭环**:`selfStats().phases` 覆盖 `frame` + 11 个常开回调(含 `openCost`),`evidence.recorder` 与 `capabilities.selfCost` 同源;25ms/s 预算,连续 3 秒超预算降一档(最高 2 档)、连续 30 秒回到预算内升档,降频只作用于 DOM 采样间隔、周期落盘与吞吐探针。
+- **真机验证补齐**:隔离 DSH 0.4.0-rc.1 长会话压测、与 1.1.1 同宿主 A/B、双端 timeline 现场(`host.samples` 重算 `share.hostMs` 差 0)、后台采样与 30 天趋势读回;REVIEW §2 未还债清零。
+
+### 修复
+
+- `createHost()` 按值传 `translate` 初值导致宿主分片文案永远露出 i18n key,改传活闭包并补守卫断言。
+- 面板底色由 `--dsw-alias-bg-overlay` 改为 `--dsw-alias-bg-layer-1`,语义色对比度 2.00–2.70 → 5.43–7.31;卡片/分段控件层次保持不变。
+- 页签下划线残留:hover 规则排除 `.ptab`,`S.tab` 的 `borderBottom` 简写改长写避免 React 切回时掉回 `currentcolor`。
+
+### 测试
+
+- 离线断言 964 → **965**(新增「传给分片工厂的 translate 都是活闭包」),计数文档同步;964 条时 P4 全量分相与预算闭环已全绿。
+
 ## [2.0.0] - 2026-12-27
 
 ### 破坏性变更
