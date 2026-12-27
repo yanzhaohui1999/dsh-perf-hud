@@ -130,13 +130,24 @@ window.__ModuleLoader__.load({
 				selfAt: 0,
 				selfCount: 0,
 				selfMax: 0,
-				// 采集分相自计时:frame 之外,每秒 / 每 N 秒的定时器回调也计入 ——
-				// 否则「落盘 + 全 DOM 遍历」花了多少时间,自计时里永远看不见。
+				// 采集分相自计时:start() 装的全部常开回调都计入 —— frame 之外还有
+				// 定时器 / 观察器 / 可见性回调,否则「落盘 + 全 DOM 遍历」花了多少时间永远看不见。
 				selfPhases: {
 					sampleTick: { ring: [], at: 0, count: 0, max: 0 },
 					sampleDom: { ring: [], at: 0, count: 0, max: 0 },
 					flush: { ring: [], at: 0, count: 0, max: 0 },
+					saveHistory: { ring: [], at: 0, count: 0, max: 0 },
+					probeLink: { ring: [], at: 0, count: 0, max: 0 },
+					longTask: { ring: [], at: 0, count: 0, max: 0 },
+					loaf: { ring: [], at: 0, count: 0, max: 0 },
+					event: { ring: [], at: 0, count: 0, max: 0 },
+					domWatch: { ring: [], at: 0, count: 0, max: 0 },
+					visibility: { ring: [], at: 0, count: 0, max: 0 },
+					openCost: { ring: [], at: 0, count: 0, max: 0 },
 				},
+				// 超预算降频闭环的档位:0=全速,1/2=逐级降频。lastMs 记当前这一秒各分相的累计耗时,
+				// 由 sampleTick 每秒结算一次;快降(连续 3 秒超预算)慢升(连续 30 秒在预算内)。
+				selfBudget: { level: 0, overSeconds: 0, calmSeconds: 0, lastMs: 0, msPerSec: 0 },
 				bundleKeys: new Set(),   // 见过的多包 URL
 				mapCache: { evicted: 0, failed: 0 },   // map 缓存淘汰 / 写失败计数(只进导出件)
 				epoch: 0,                // 每个采集代递增:异步结果跨代一律丢弃(见 fetchTextWithin)

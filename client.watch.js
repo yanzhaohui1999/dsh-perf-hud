@@ -32,6 +32,7 @@ window.__ModuleLoader__.load({
 				WATCH_RECENT_MAX,
 				WATCH_SCRIPT_MAX,
 				WATCH_TRIGGER_MS,
+				recordSelfPhase,
 				bumpTally,
 				bundleMap,
 				ensureScriptLines,
@@ -167,7 +168,12 @@ window.__ModuleLoader__.load({
 			}
 			try {
 				const observer = new Observer((list) => {
-					for (const entry of list.getEntries()) watchLoaf(entry);
+					const selfStarted = performance.now();
+					try {
+						for (const entry of list.getEntries()) watchLoaf(entry);
+					} finally {
+						recordSelfPhase('loaf', performance.now() - selfStarted);
+					}
 				});
 				// 不带 buffered:每次重新挂观察器(disable→enable、HMR 重载)都会把最近 200 条重放
 				// 一遍,同一个 startTime 于是被重新触发 —— 实测同一次卡顿裂成了 i2 / i29 / i31
@@ -227,7 +233,12 @@ window.__ModuleLoader__.load({
 			if (watch.eventSupported.length === 0) return (watch.eventState = 'unsupported:no-event-timing');
 			try {
 				const observer = new Observer((list) => {
-					for (const entry of list.getEntries()) watchInteraction(entry);
+					const selfStarted = performance.now();
+					try {
+						for (const entry of list.getEntries()) watchInteraction(entry);
+					} finally {
+						recordSelfPhase('event', performance.now() - selfStarted);
+					}
 				});
 				// 也不带 buffered:挂上之前的事件不属于这段时间的交互(同 LoAF 那条的理由)
 				for (const type of watch.eventSupported) {

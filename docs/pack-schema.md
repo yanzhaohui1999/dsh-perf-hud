@@ -184,7 +184,7 @@ timeline
 
 "核心事实在 `context` / `incident`,附件在 `evidence`":`scope` 写明这一层各自的时间基准 —— 除 `timeline` 与事故窗口对齐之外,`recorder` / `hostCpuProfile` / `armed` / `hostSampling` / `openCost` / `history` 都是**导出时刻**的读数,别和 `incident.frames` / `incident.summary` 相加或互相印证。`capabilities` 与 `manifest.capabilities` 是同一对象(见 §4),让只拿到单份 `incident.json` 的读方也能看到采集档位。
 
-- `recorder` = `selfStats()`(`p99` / `max` / `samples` / `phases`),与 `capabilities.selfCost` 同一份读数。
+- `recorder` = `selfStats()`(`p99` / `max` / `samples` / `phases` / `budget`),与 `capabilities.selfCost` 同一份读数。`phases` 覆盖 `start()` 装的全部常开回调:`frame` 与 `sampleTick` / `sampleDom` / `flush` / `saveHistory` / `probeLink` / `longTask` / `loaf` / `event` / `domWatch` / `visibility` / `openCost`,各有 `p99` / `max` / `samples`(空环给 `null`,不编 0);`probeLink` 只量同步派发段,await 之后的回执处理按网络时序不算连续阻塞回调。`budget` 是超预算降频闭环的读数:`{ level, throttled, msPerSec, budgetMs, overSeconds, calmSeconds }`,预算 25ms/s,连续 3 秒超预算降一档(最多 2 档:DOM 采样 ×2/×4、周期落盘与吞吐探针跳拍),连续 30 秒在预算内升回一档;`frame` 与 1 秒采样、宿主 rtt 不降频。
 - `history` / `hostCpuProfile` / `armed` / `hostSampling` / `openCost` 的口径与原来 `context` 下同名段完全一致(见 §3.2 与 §3.8 / §3.9 的原文)。
 - `timeline` 与原来 `incident.timeline`(§3.7)的形状与取段规则完全一致,只是位置从 `incident.timeline` 移到 `evidence.timeline`;一条都不重叠时键不出现。
 
@@ -464,7 +464,7 @@ devtools-trace
 
 **加叶子可以**(新增一条"采到了/没采到"的说明),**删叶子或改 `state` 取值域是契约破坏**。
 
-- `selfCost` 是 `selfStats()` 给的记录器自身开销(`p99` / `max` / `samples` / `phases`),与 `evidence.recorder` 同一份读数:能力矩阵声明"这一档采到了什么",同时声明"测量本身贵不贵"。它与 `evidence.recorder` 一样是**导出时刻**的读数,`samples = 0` 是"还没采到",不是零成本。
+- `selfCost` 是 `selfStats()` 给的记录器自身开销(`p99` / `max` / `samples` / `phases` / `budget`,见 §3.2),与 `evidence.recorder` 同一份读数:能力矩阵声明"这一档采到了什么",同时声明"测量本身贵不贵"。它与 `evidence.recorder` 一样是**导出时刻**的读数,`samples = 0` 是"还没采到",不是零成本。
 
 ### 4.2 每个叶子的形状
 
@@ -540,7 +540,7 @@ README.md
 | manifest `schemaVersion: 1` → `2` | 加 `manifest.complete` 与 `manifest.incident.integrity`(都来自上面那条) |
 | manifest `schemaVersion: 2` → `3` / incident `schema: 3` → `4` / capabilities `schema: 1` → `2` | `context.missing` 改结构化 `{code, category, detail}`;新增 `context.diagnosis` 与 `capabilities.selfCost`;可选证据附件统一进 `evidence{}`(`incident.timeline` 移到 `evidence.timeline`),summary.md 与 incident.json 同源 |
 | 旧读方遇到不认识的版本 | 说明差异,按 §7.2 只读自己认得的键 |
-| 不升版本的加字段 | `context.hostCpuProfile` / `context.recorder`(0.9.x)、`summary.worstFrameJs` 一类的派生读数、`incident.timeline`(1.0 / A4)、`frames[].gapReason` + `summary.visibleFreezeMs/visibleFreezeFrames/refreshHz/budgetMisses`(1.0 之后)、`context.history`(30 天日聚合)、`context.armed` 与 `context.openCost`(1.1)、`timeline[].mode` + `context.hostSampling`(1.1,方向 2 后台宿主采样)—— 都是**可选**,老包里没有照样读 |
+| 不升版本的加字段 | `context.hostCpuProfile` / `context.recorder`(0.9.x)、`summary.worstFrameJs` 一类的派生读数、`incident.timeline`(1.0 / A4)、`frames[].gapReason` + `summary.visibleFreezeMs/visibleFreezeFrames/refreshHz/budgetMisses`(1.0 之后)、`context.history`(30 天日聚合)、`context.armed` 与 `context.openCost`(1.1)、`timeline[].mode` + `context.hostSampling`(1.1,方向 2 后台宿主采样)、`recorder.phases` 新增的 8 个常开分相与 `recorder.budget`(2.0.x 全量分相自计时)—— 都是**可选**,老包里没有照样读 |
 | 不升版本的删字段 | `manifest.dshVersion`(0.9.0)—— **违反本节规则的那一条**,已记进 [REVIEW](../REVIEW.md) §2;以后不许再这样 |
 
 ---

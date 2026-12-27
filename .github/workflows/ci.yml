@@ -51,10 +51,10 @@ jobs:
       - name: README links & images (absolute or shipped)
         run: npm run readme:check
 
-      # 954 条离线断言:attribution 11 / logic 815 / host 100 / compat 19 / replay 9。
+      # 964 条离线断言:attribution 11 / logic 825 / host 100 / compat 19 / replay 9。
       # logic.mjs 会把 client.js 里的真函数抽进沙箱,所以它同时是客户端半的回归门;
       # compat.mjs 用**上一版 schemaVersion** 的夹具包喂当前读方(1.0 的冻结承诺靠它)。
-      - name: Offline suites (954 assertions)
+      - name: Offline suites (964 assertions)
         run: |
           node tests/attribution.mjs
           node tests/logic.mjs
@@ -85,11 +85,11 @@ jobs:
             total=$((total + count))
           done
           echo "total: $total"
-          test "$total" -eq 954
+          test "$total" -eq 964
           # 文档里的数字也要跟着走:CONTRIBUTING 曾经停在 325 / 39 / 358,而这条门禁
           # 以前只核总数 —— 五份文档里任何一份漏改,读者看到的就不是实际条数。
           for doc in README.md README_EN.md REVIEW.md AGENTS.md CONTRIBUTING.md; do
-            grep -q "954" "$doc" || { echo "$doc 里没有 954"; exit 1; }
+            grep -q "964" "$doc" || { echo "$doc 里没有 964"; exit 1; }
           done
 
   # 发货门禁单开一个 job:它跟 Node 版本无关,没必要在 22 / 24 两条腿上各跑一遍,

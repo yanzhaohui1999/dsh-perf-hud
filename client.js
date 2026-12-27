@@ -451,7 +451,7 @@ window.__ModuleLoader__.load({
 			return require.async('./client.probe.js').then((module) => {
 				probeApi = module.createProbe({
 					W, PKG, state, natives, MUT_WINDOW_MS, MUT_SAMPLE, RECENT_MAX,
-					REACT_INTERNAL, looksLikeInfrastructure, ownerFromStack,
+					REACT_INTERNAL, looksLikeInfrastructure, ownerFromStack, recordSelfPhase,
 				});
 				return probeApi;
 			}, (error) => {
@@ -474,7 +474,7 @@ window.__ModuleLoader__.load({
 					state, natives, round1, percentile, clock, translate, bump,
 					markDirty: () => { dirty = true; }, markResolved, primeBundleMaps,
 					setDeep, stop, applyProbeState, fetchJsonWithin, fetchFailureText, isAbortError,
-					machines: machinesApi,
+					machines: machinesApi, recordSelfPhase,
 					HOST_ROUTE, FETCH_TIMEOUT_MS, HOST_STALE_MS, LOAD_BYTES,
 					RTT_INTERVAL_MS, LOAD_INTERVAL_MS, HOST_PROFILE_POLL_MS, HOST_PROFILE_POLL_GRACE_MS,
 					ARMED_SEGMENTS_MAX, ARMED_SEGMENT_SECONDS, ARMED_SYNC_MS, ARMED_TICK_MS, ARMED_WAKE_MS,
@@ -627,6 +627,7 @@ window.__ModuleLoader__.load({
 					rate,
 					rateText,
 					recordError,
+					recordSelfPhase,
 					recorderText,
 					renderErrorView,
 					replayCellTitle,
@@ -1120,10 +1121,11 @@ window.__ModuleLoader__.load({
 		const DOM_SAMPLE_SLOW_MS = 10000;
 		const DOM_SAMPLE_BIG_NODES = 5000;
 
-		function domSampleInterval(nodes, collapsed) {
-			if (collapsed === true) return DOM_SAMPLE_SLOW_MS;
-			if (typeof nodes === 'number' && Number.isFinite(nodes) && nodes > DOM_SAMPLE_BIG_NODES) return DOM_SAMPLE_SLOW_MS;
-			return DOM_SAMPLE_MS;
+		function domSampleInterval(nodes, collapsed, level = 0) {
+			const base = collapsed === true ? DOM_SAMPLE_SLOW_MS
+				: (typeof nodes === 'number' && Number.isFinite(nodes) && nodes > DOM_SAMPLE_BIG_NODES ? DOM_SAMPLE_SLOW_MS : DOM_SAMPLE_MS);
+			// 自身开销超预算时降频:1 档 ×2、2 档 ×4;预算回到范围内自动升回。
+			return base * (level >= SELF_BUDGET_LEVEL_MAX ? 4 : level >= 1 ? 2 : 1);
 		}
 
 		// ───────────────────────── 插桩:调度点抓栈 + 回调计时 ─────────────────────────
@@ -1679,6 +1681,17 @@ window.__ModuleLoader__.load({
 			}
 		}
 
+		// 30 天聚合的 5 秒定时器入口:自身耗时进分相,超预算时按档位跳拍(只跳周期落盘,
+		// force 路径 / stop() 补写不受影响 —— 那是不能丢的证据)。
+		let historyTickAt = 0;
+		function historyTick() {
+			const level = selfBudgetLevel();
+			historyTickAt += 1;
+			if (level > 0 && historyTickAt % (level + 1) !== 0) return;
+			const selfStarted = performance.now();
+			try { saveHistory(); } finally { recordSelfPhase('saveHistory', performance.now() - selfStarted); }
+		}
+
 		/** 读回:形状不对的**整天丢掉**并记原因;键不存在 = 没有历史(不是 0)。 */
 		function restoreHistory() {
 			const history = state.watch.history;
@@ -1720,6 +1733,13 @@ window.__ModuleLoader__.load({
 		// ───────────────────────────── FPS:1 秒滚动窗口 ─────────────────────────────
 		const SELF_RING = 600;
 		const SELF_PHASE_RING = 240;   // 分相计时环:每秒一次的回调留最近 4 分钟
+		// 自身开销预算:常开回调每秒占主线程 > 25ms(2.5% 单核)即超预算。
+		// 连续 3 秒超预算降一档(最多 2 档),连续 30 秒在预算内才升回 —— 快降慢升,
+		// 避免偶发抖动把采样精度拖没,也避免"贵了却一直没人管"。
+		const SELF_BUDGET_MS_PER_SEC = 25;
+		const SELF_BUDGET_OVER_SECONDS = 3;
+		const SELF_BUDGET_CALM_SECONDS = 30;
+		const SELF_BUDGET_LEVEL_MAX = 2;
 
 		/**
 		 * A1:记录器自身开销。测量别人的东西必须先自证"我没让它变慢" —— 每帧给自己的
@@ -1731,10 +1751,11 @@ window.__ModuleLoader__.load({
 			else { ring[state.render.selfAt % SELF_RING] = ms; state.render.selfAt += 1; }
 			state.render.selfCount += 1;
 			if (ms > state.render.selfMax) state.render.selfMax = ms;
+			state.render.selfBudget.lastMs += ms;
 		}
 
 		/**
-		 * 分相自计时:frame 之外的常开定时器(sampleTick / sampleDom / flush)各留一个环。
+		 * 分相自计时:start() 装的全部常开回调(frame 之外)各留一个环。
 		 * 每次调用都记,含"这次什么都没做"的 flush —— 它也要算进记录器自己的成本里。
 		 */
 		function recordSelfPhase(phase, ms) {
@@ -1744,6 +1765,36 @@ window.__ModuleLoader__.load({
 			else { entry.ring[entry.at % SELF_PHASE_RING] = ms; entry.at += 1; }
 			entry.count += 1;
 			if (ms > entry.max) entry.max = ms;
+			state.render.selfBudget.lastMs += ms;
+		}
+
+		function selfBudgetLevel() {
+			const budget = state.render.selfBudget;
+			return budget === undefined ? 0 : budget.level;
+		}
+
+		/** 每秒由 sampleTick 结算一次:超预算降频、回到预算内升频,读数落 selfBudget 供导出件照实声明。 */
+		function selfBudgetTick() {
+			const budget = state.render.selfBudget;
+			const ms = budget.lastMs;
+			budget.lastMs = 0;
+			budget.msPerSec = round1(ms);
+			if (ms > SELF_BUDGET_MS_PER_SEC) {
+				budget.overSeconds += 1;
+				budget.calmSeconds = 0;
+				if (budget.overSeconds >= SELF_BUDGET_OVER_SECONDS && budget.level < SELF_BUDGET_LEVEL_MAX) {
+					budget.level += 1;
+					budget.overSeconds = 0;
+				}
+			} else {
+				budget.calmSeconds += 1;
+				budget.overSeconds = 0;
+				if (budget.calmSeconds >= SELF_BUDGET_CALM_SECONDS && budget.level > 0) {
+					budget.level -= 1;
+					budget.calmSeconds = 0;
+				}
+			}
+			return budget.level;
 		}
 
 		/**
@@ -1758,6 +1809,9 @@ window.__ModuleLoader__.load({
 			return { p99: round1(percentile(sorted, 99)), max: round1(entry.max), samples: entry.ring.length };   // percentile 的 p 是百分数
 		}
 
+		/** 分相键清单是唯一的:state 四片里的 selfPhases 与 selfStats().phases 同源,改一处两边都跟。 */
+		const SELF_PHASE_NAMES = ['sampleTick', 'sampleDom', 'flush', 'saveHistory', 'probeLink', 'longTask', 'loaf', 'event', 'domWatch', 'visibility', 'openCost'];
+
 		function selfStats() {
 			const frame = selfPhaseStats({
 				ring: state.render.selfRing,
@@ -1765,16 +1819,24 @@ window.__ModuleLoader__.load({
 				count: state.render.selfCount,
 			});
 			const phases = state.render.selfPhases;
+			const out = { frame };
+			for (const name of SELF_PHASE_NAMES) {
+				out[name] = selfPhaseStats(phases === undefined ? undefined : phases[name]);
+			}
+			const budget = state.render.selfBudget;
 			return {
 				p99: frame.p99,
 				max: frame.max,
 				samples: frame.samples,
-				// frame 之外的三个分相:常开档的主要成本在这里,不只报 rAF。
-				phases: {
-					frame,
-					sampleTick: selfPhaseStats(phases === undefined ? undefined : phases.sampleTick),
-					sampleDom: selfPhaseStats(phases === undefined ? undefined : phases.sampleDom),
-					flush: selfPhaseStats(phases === undefined ? undefined : phases.flush),
+				// frame 之外的全量常开分相:常开档的主要成本在这里,不只报 rAF。
+				phases: out,
+				budget: {
+					level: budget === undefined ? 0 : budget.level,
+					throttled: budget !== undefined && budget.level > 0,
+					msPerSec: budget === undefined ? 0 : budget.msPerSec,
+					budgetMs: SELF_BUDGET_MS_PER_SEC,
+					overSeconds: budget === undefined ? 0 : budget.overSeconds,
+					calmSeconds: budget === undefined ? 0 : budget.calmSeconds,
 				},
 			};
 		}
@@ -1819,14 +1881,19 @@ window.__ModuleLoader__.load({
 			hiddenRanges.length = 0;
 		}
 		function rememberVisibility() {
-			if (document.visibilityState === 'hidden') {
-				if (hiddenSince === 0) hiddenSince = performance.now();
-				return;
+			const selfStarted = performance.now();
+			try {
+				if (document.visibilityState === 'hidden') {
+					if (hiddenSince === 0) hiddenSince = performance.now();
+					return;
+				}
+				if (hiddenSince === 0) return;
+				hiddenRanges.push({ from: hiddenSince, to: performance.now() });
+				if (hiddenRanges.length > HIDDEN_RANGE_MAX) hiddenRanges.shift();
+				hiddenSince = 0;
+			} finally {
+				recordSelfPhase('visibility', performance.now() - selfStarted);
 			}
-			if (hiddenSince === 0) return;
-			hiddenRanges.push({ from: hiddenSince, to: performance.now() });
-			if (hiddenRanges.length > HIDDEN_RANGE_MAX) hiddenRanges.shift();
-			hiddenSince = 0;
 		}
 		/** 这段间隙里有没有"页面当时确实隐藏"的证据(只认与区间重叠的记录)。 */
 		function hiddenOverlaps(start, end) {
@@ -1982,7 +2049,12 @@ window.__ModuleLoader__.load({
 			if (Array.isArray(supported) && supported.indexOf('longtask') === -1) return null;
 			try {
 				const observer = new W.PerformanceObserver((list) => {
-					for (const entry of list.getEntries()) addLongTask(entry);
+					const selfStarted = performance.now();
+					try {
+						for (const entry of list.getEntries()) addLongTask(entry);
+					} finally {
+						recordSelfPhase('longTask', performance.now() - selfStarted);
+					}
 				});
 				observer.observe({ entryTypes: ['longtask'] });
 				return observer;
@@ -2036,7 +2108,7 @@ window.__ModuleLoader__.load({
 		 */
 		function scheduleDomSample() {
 			if (state.render.on === false) return;
-			const delay = domSampleInterval(state.render.dom.total, state.ui.collapsed);
+			const delay = domSampleInterval(state.render.dom.total, state.ui.collapsed, selfBudgetLevel());
 			state.render.domTimer = natives.setTimeout(() => {
 				if (state.render.on === false) return;
 				sampleDom();
@@ -2329,6 +2401,7 @@ window.__ModuleLoader__.load({
 				ambientCapturedSeen = state.watch.captured;
 				void syncHostAmbient();
 			}
+			selfBudgetTick();
 			recordSelfPhase('sampleTick', performance.now() - selfStarted);
 		}
 
@@ -3127,7 +3200,7 @@ window.__ModuleLoader__.load({
 			state.render.flushTimer = natives.setInterval(() => flush(false), FLUSH_INTERVAL_MS);
 			// 30 天聚合不搭 60 秒的 ring flush:它自己 5 秒写一次(saveHistory 按 dirty 去重,
 			// 没有新帧时是空调用)。落盘粒度是 W5 承诺的"每 5 秒",不是 60 秒。
-			state.render.historyTimer = natives.setInterval(saveHistory, HISTORY_FLUSH_MS);
+			state.render.historyTimer = natives.setInterval(historyTick, HISTORY_FLUSH_MS);
 			state.render.ltObserver = startLongTask();
 			state.watch.on = true;
 			startLoaf();
@@ -3141,10 +3214,19 @@ window.__ModuleLoader__.load({
 			// 吞吐探针原来是首个 60 秒才跑,面板那一格会空一分钟看着像被截断 —— 先补一次。
 			natives.setTimeout(() => probeLink('load'), 3000);
 			state.host.linkTimer = natives.setInterval(() => probeLink('rtt'), RTT_INTERVAL_MS);
-			state.host.loadTimer = natives.setInterval(() => probeLink('load'), LOAD_INTERVAL_MS);
+			state.host.loadTimer = natives.setInterval(loadProbeTick, LOAD_INTERVAL_MS);
 			// 后台宿主采样:用户开过(落盘了)就重新让宿主采起来。它在宿主进程里,与 HUD 开关解耦 ——
 			// 但关 HUD(=插件不再采)时必须让它停(见 stop()),否则会留下"没人要的采样"。
 			if (state.render.ambient === true) void startHostAmbient();
+		}
+
+		// 吞吐探针(可选读数):自身开销到 2 档时隔拍再测,宿主快照那条 rtt 不做降频
+		// (它是归因与宿主新鲜度的输入,不能因为自己贵就停)。
+		let loadProbeTickAt = 0;
+		function loadProbeTick() {
+			loadProbeTickAt += 1;
+			if (selfBudgetLevel() >= SELF_BUDGET_LEVEL_MAX && loadProbeTickAt % 2 !== 0) return;
+			probeLink('load');
 		}
 
 		function stop() {
@@ -3367,28 +3449,33 @@ window.__ModuleLoader__.load({
 
 		/** 观察器回调:只做"要不要再看一眼",真正的判定全在 openCostTick 里(每帧最多一次)。 */
 		function openCostMutations(records) {
-			const pending = state.render.openCost.pending;
-			if (pending === null) return;
-			// 已经拿到正文节点:变更只可能改"行选中 / 字符数",合并到下一帧算,不再逐条扫。
-			if (pending.content !== null) {
-				scheduleOpenCheck();
-				return;
-			}
-			for (const record of records) {
-				if (record.type === 'attributes' || record.type === 'characterData') {
+			const selfStarted = performance.now();
+			try {
+				const pending = state.render.openCost.pending;
+				if (pending === null) return;
+				// 已经拿到正文节点:变更只可能改"行选中 / 字符数",合并到下一帧算,不再逐条扫。
+				if (pending.content !== null) {
 					scheduleOpenCheck();
 					return;
 				}
-				if (record.type !== 'childList') continue;
-				for (const node of record.addedNodes) {
-					if (node === null || typeof node !== 'object' || node.nodeType !== 1) continue;
-					const found = openContentWithin(node, pending.sessionId);
-					if (found !== null) {
-						pending.content = found;
+				for (const record of records) {
+					if (record.type === 'attributes' || record.type === 'characterData') {
 						scheduleOpenCheck();
 						return;
 					}
+					if (record.type !== 'childList') continue;
+					for (const node of record.addedNodes) {
+						if (node === null || typeof node !== 'object' || node.nodeType !== 1) continue;
+						const found = openContentWithin(node, pending.sessionId);
+						if (found !== null) {
+							pending.content = found;
+							scheduleOpenCheck();
+							return;
+						}
+					}
 				}
+			} finally {
+				recordSelfPhase('openCost', performance.now() - selfStarted);
 			}
 		}
 
@@ -3406,6 +3493,10 @@ window.__ModuleLoader__.load({
 		 *      (页可能已经静止,等不到下一次 DOM 变更)。
 		 */
 		function openCostTick() {
+			const selfStarted = performance.now();
+			try { openCostTickBody(); } finally { recordSelfPhase('openCost', performance.now() - selfStarted); }
+		}
+		function openCostTickBody() {
 			const open = state.render.openCost;
 			open.raf = 0;
 			const pending = open.pending;

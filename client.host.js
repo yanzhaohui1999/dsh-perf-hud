@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
 	factory: (require) => {
 		const exports = {};
 		exports.createHost = (deps) => {
-			const { state, natives, round1, percentile, clock, translate, bump, markDirty, markResolved, primeBundleMaps, setDeep, stop, applyProbeState, fetchJsonWithin, fetchFailureText, isAbortError, machines, HOST_ROUTE, FETCH_TIMEOUT_MS, HOST_STALE_MS, LOAD_BYTES, RTT_INTERVAL_MS, LOAD_INTERVAL_MS, HOST_PROFILE_POLL_MS, HOST_PROFILE_POLL_GRACE_MS, ARMED_SEGMENTS_MAX, ARMED_SEGMENT_SECONDS, ARMED_SYNC_MS, ARMED_TICK_MS, ARMED_WAKE_MS, AMBIENT_KEEP_FALLBACK, LS_AMBIENT, PKG } = deps;
+			const { state, natives, round1, percentile, clock, translate, bump, markDirty, markResolved, primeBundleMaps, setDeep, stop, applyProbeState, fetchJsonWithin, fetchFailureText, isAbortError, machines, recordSelfPhase, HOST_ROUTE, FETCH_TIMEOUT_MS, HOST_STALE_MS, LOAD_BYTES, RTT_INTERVAL_MS, LOAD_INTERVAL_MS, HOST_PROFILE_POLL_MS, HOST_PROFILE_POLL_GRACE_MS, ARMED_SEGMENTS_MAX, ARMED_SEGMENT_SECONDS, ARMED_SYNC_MS, ARMED_TICK_MS, ARMED_WAKE_MS, AMBIENT_KEEP_FALLBACK, LS_AMBIENT, PKG } = deps;
 			const {
 				clampHostProfileSeconds, hostCpuProfileStartBody, hostCpuProfileAfterStart, hostCpuProfileAfterGet,
 				clampArmedWindow, clampArmedSegment, armedPlanStart, armedPlanEnd, armedTickDue,
@@ -68,13 +68,20 @@ window.__ModuleLoader__.load({
 	
 			/** RTT 探针:请求带 1KB cache-buster(别缓存,也别让代理吞掉);吞吐探针多要 64KB。 */
 			async function probeLink(kind) {
+				// 自计时只量同步派发段:await 之后的回执处理由网络时序决定,不是一段连续的阻塞回调。
+				const selfStarted = performance.now();
+				let query;
+				try {
+					// 后台采样开着时顺带续租约(`?ambient=1`):这条 GET 本来每 10 秒就有,不另加心跳请求。
+					// 客户端停下(关 HUD / 页面关掉 / 插件卸载)之后宿主租约到点自己停。
+					const ambientParam = state.render.ambient === true ? '&ambient=1' : '';
+					query = kind === 'load'
+						? `?t=${Date.now()}&bytes=${LOAD_BYTES}${ambientParam}`
+						: `?t=${Date.now()}&pad=${'x'.repeat(1024)}${ambientParam}`;
+				} finally {
+					recordSelfPhase('probeLink', performance.now() - selfStarted);
+				}
 				const started = performance.now();
-				// 后台采样开着时顺带续租约(`?ambient=1`):这条 GET 本来每 10 秒就有,不另加心跳请求。
-				// 客户端停下(关 HUD / 页面关掉 / 插件卸载)之后宿主租约到点自己停。
-				const ambientParam = state.render.ambient === true ? '&ambient=1' : '';
-				const query = kind === 'load'
-					? `?t=${Date.now()}&bytes=${LOAD_BYTES}${ambientParam}`
-					: `?t=${Date.now()}&pad=${'x'.repeat(1024)}${ambientParam}`;
 				try {
 					const { response, data: payload } = await fetchJsonWithin(`${HOST_ROUTE}${query}`, { cache: 'no-store', credentials: 'same-origin' }, FETCH_TIMEOUT_MS.host);
 					if (response.ok === false) throw new Error(`HTTP ${response.status}`);

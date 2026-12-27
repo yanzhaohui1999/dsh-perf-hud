@@ -16,7 +16,7 @@
 | 3 | 声明 `dsh.bundle.patch` | ✅ `cordis.patch.yml` 形态正确 —— 这是市场收录最常见的被拒原因 |
 | 4 | 公开仓库 + topic | ✅ 已公开,`dsh-plugin` 等 6 个 topic 在场 |
 | 5 | 产物无死链 | ✅ 1.0.0 已发布(registry `fileCount` **38**;433.9 kB tarball / 1.18 MB unpacked);**1.1.0 打包实测 39 个文件 / 498.8 kB tarball / 1.37 MB unpacked**(含 `tools/` 19 个、`locale/`、`skills/`;`tests/` 与 `fixtures/` 不进包);`release.yml` 逐份核(含 `tools/`、`locale/` 按目录核) |
-| 6 | 门禁全绿 | ✅ **954** 条离线断言(attribution 11 / logic 815 / host 100 / compat 19 / replay 9)+ **离线渲染冒烟**(六屏 + 关闭态);CI 与 `release.yml` 都跑:两个半边的 `node --check` + 五套件 + 冒烟 + 「断言总数与文档一致」+ README 链接 / 图片门禁(绝对 URL 或随包,锚点须有同名标题) |
+| 6 | 门禁全绿 | ✅ **964** 条离线断言(attribution 11 / logic 825 / host 100 / compat 19 / replay 9)+ **离线渲染冒烟**(六屏 + 关闭态);CI 与 `release.yml` 都跑:两个半边的 `node --check` + 五套件 + 冒烟 + 「断言总数与文档一致」+ README 链接 / 图片门禁(绝对 URL 或随包,锚点须有同名标题) |
 | 7 | 投稿形式 | ✅ 2026-10-18 提 PR [awesome-dsh-plugin#7814](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/7814)(单文件 `data/plugins/…yml`),**2026-10-19 01:29 已合并** |
 | 8 | 兼容性声明 | ✅ `engines.dsh` 与三个客户端 inject 包统一 `>=0.2.0-rc.2 <0.5.0-0`;`dsh.compatibility.dshReleases` **只列真跑过的版本**(`0.2.1-rc.1` / `0.2.1-rc.3` / `0.3.0-rc.2` / `0.4.0-rc.1`),每条在 `docs/plans/*-v1-acceptance.md` 里有机器标记,`npm run pack:check` 逐条核(声明了没跑过 / 越界 / 空矩阵都红) |
 
@@ -39,6 +39,7 @@
 10. ~~**`tools/inspect-incident.mjs` 读不了自家 fixture**~~ → **已还(2026-11-07,`00b4706`)**:`tests/fixtures/incident-real.json` 是 `{incident, thresholds, redaction}` 的**切片**,工具按完整包判 `kind`,于是 `kind=undefined` 退出 1 —— 仓库自带的样本自己读不了。现在按形状自动认切片(`thresholds` / `redaction` 从顶层搬进 `context`,渲染仍只有一条路),其它形状明确报错并提示 `--allow-slice`;**切片会被说出来**(没有 `context.missing`,那三段显式写"切片里没有这一栏 —— 不是没有缺口")。用法写进工具头部注释,人读的入口在 [`docs/verification.md`](docs/verification.md) §2.2。
 12. ~~**票据容器无上限**~~ → **已还(2026-11-08)**:`setBundle` 的一次性票据 Map 有 `TICKET_MAX = 64` 的硬上限;`arm` 时先清过期,仍满员则按插入序驱逐最旧并累计 `evicted`,`arm` 回执与 GET `host.tickets` 都回 `{ max, live, evicted }`。断言 933 → **938**(host 94 → 99):超限后 `live` 不再增长 / 被驱逐的旧票 403 / 新票仍可写 / GET 可读计数 / 默认 64。
 13. ~~**同源 CSRF 面 / 包与回放接口无来源校验**~~ → **已确认,无需在本仓加校验(2026-11-08)**:唯一的网络入口是 `/api/dsh-perf-hud/host`(`connection.fetch.register`),没有单独的 pack / 回放 HTTP 接口(导出是页内 Blob、回放是静态页)。跨站请求在到达 handler 前已被 DSH `connection` 的 `isTrustedApiRequest` 挡住:Host 必须是本机 / bind / trusted,`Sec-Fetch-Site: cross-site` 直接 403,带 `Origin` 时要求同权威 —— 这道围栏自 `0.2.0-rc.1` 起就在(DSH `01d68dee4e`),覆盖声明兼容的 `0.2.1-rc.1` / `0.2.1-rc.3`。**同源**脚本仍能自己 `arm`,这不是 Origin / 自定义头能区分的;票据定位已在 `af81d4f` 改正为"反盲 CSRF / 重放,不是授权边界",本轮不再叠加一层重复校验。
+14. ~~**自计时只覆盖 3/11 个常开回调、超预算不降频(P4 成本账本)**~~ → **已还(2026-12-27)**:`selfStats().phases` 覆盖 `start()` 装的全部常开回调(`frame` + `sampleTick` / `sampleDom` / `flush` / `saveHistory` / `probeLink` / `longTask` / `loaf` / `event` / `domWatch` / `visibility` / `openCost`),`evidence.recorder` 与 `capabilities.selfCost` 同源;新增 `budget` 闭环(25ms/s 预算,连续 3 秒超预算降一档、最高 2 档,连续 30 秒在预算内升回;降频只作用于 DOM 采样间隔、周期落盘与吞吐探针,不影响 1 秒采样 / 帧环 / 宿主 rtt)。离线断言 **964** 条 + 隔离 DSH 0.4.0-rc.1 五个真页面验收器全绿;真页面 15 秒实测自身开销 `msPerSec=1`、`level=0`,各分相 p99 均 ≤0.9ms。**P4 余项**:第 11 条双端 timeline 真机现场与 1.1 未验证项(武装窗口宿主段 / 后台采样实际开销 / 30 天趋势)仍未还。
 
 ---
 

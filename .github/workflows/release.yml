@@ -65,7 +65,7 @@ jobs:
           for file in client.*.js; do node --check "$file"; done
           for file in tools/*.mjs; do node --check "$file"; done
 
-      - name: Offline suites (954 assertions)
+      - name: Offline suites (964 assertions)
         run: |
           node tests/attribution.mjs
           node tests/logic.mjs
@@ -104,9 +104,9 @@ jobs:
             total=$((total + count))
           done
           echo "total: $total"
-          test "$total" -eq 954
+          test "$total" -eq 964
           for doc in README.md README_EN.md REVIEW.md AGENTS.md CONTRIBUTING.md; do
-            grep -q "954" "$doc" || { echo "$doc 里没有 954"; exit 1; }
+            grep -q "964" "$doc" || { echo "$doc 里没有 964"; exit 1; }
           done
 
       # 发布产物核对:两个半边、patch、图标、许可证、package.json,以及 README / AGENTS 链接到的

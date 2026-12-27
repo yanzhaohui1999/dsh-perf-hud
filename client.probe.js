@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
 	factory: (require) => {
 		const exports = {};
 		exports.createProbe = (deps) => {
-			const { W, PKG, state, natives, MUT_WINDOW_MS, MUT_SAMPLE, RECENT_MAX, REACT_INTERNAL, looksLikeInfrastructure, ownerFromStack } = deps;
+			const { W, PKG, state, natives, MUT_WINDOW_MS, MUT_SAMPLE, RECENT_MAX, REACT_INTERNAL, looksLikeInfrastructure, ownerFromStack, recordSelfPhase } = deps;
 			const FIBER_SCAN_MAX = 64;   // 每次 longtask 最多试 64 个入口:够用,且不会变成新的长任务
 			const DESCEND_MAX = 200;     // 往子树里找时最多访问 200 个 fiber
 			const changedNodes = [];
@@ -28,9 +28,14 @@ window.__ModuleLoader__.load({
 			function startDomWatch() {
 				if (domWatch !== null || typeof W.MutationObserver !== 'function') return;
 				const observer = new W.MutationObserver((records) => {
-					const now = performance.now();
-					for (const record of records) changedNodes.push({ node: record.target, at: now });
-					trimChangedNodes(now);
+					const selfStarted = performance.now();
+					try {
+						const now = performance.now();
+						for (const record of records) changedNodes.push({ node: record.target, at: now });
+						trimChangedNodes(now);
+					} finally {
+						recordSelfPhase('domWatch', performance.now() - selfStarted);
+					}
 				});
 				observer.observe(document.documentElement, { childList: true, subtree: true });
 				domWatch = observer;

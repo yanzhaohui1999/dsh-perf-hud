@@ -473,7 +473,7 @@ check('后台:续租约搭在已经在跑的探针上(不新增心跳请求 / �
 	(() => {
 		const probe = hostSource.slice(hostSource.indexOf('async function probeLink('), hostSource.indexOf('async function requestHostEventWatch('));
 		return [/ambientParam = state\.render\.ambient === true \? '&ambient=1' : ''/.test(probe),
-			probe.indexOf('ambientParam') < probe.indexOf('const query'),
+			probe.indexOf('ambientParam') < probe.indexOf('query = kind'),
 			// 采集侧不加新定时器:后台段的取回只由"宿主快照里的 lastIndex 涨了"与"事故刚结算"触发
 			/ambientNeedsSync\(hostAmbient\)/.test(probe),
 			/state\.watch\.captured !== ambientCapturedSeen/.test(source),
@@ -849,19 +849,20 @@ check('状态四片:state 就是 ui / watch / host / render 四片,每片都有�
 	[['host', 'render', 'ui', 'watch'], true]);
 // 字段数写死是故意的:挪字段(把一页读数搬到另一片)是结构变更,要连同这一行一起交代。
 // 它同时挡住一类静默错误 —— 字段被复制进两片后,谁写谁读就说不清了。
-check('状态四片:四片的字段数 == 23 / 58 / 38 / 18(挪字段要改这一行并说明理由)',
+check('状态四片:四片的字段数 == 23 / 59 / 38 / 18(挪字段要改这一行并说明理由)',
 	// watch 片的 38 = 守夜对象自己的 30 个键 + tally + history + 场景/空闲基线 6 个(它本来就是一整层)
 	// render +1 = armed(武装窗口的状态机,属于"档位/采集"那一层);
 	// render 再 +1 = openCost(打开 / 切换会话耗时的 ring + 一次等待的运行时引用,同属采集层);
 	// render 再 +1 = ambient(后台宿主采样的开关:它决定"宿主那一侧有没有在采",与 deep / precise
 	//   同属"档位/采集"那一层,所以不进 ui —— ui 是面板自己的视图状态);
 	// render 再 +1 = selfPhases(常开回调的分相自计时环,属于"自身开销"那一层);
+	// render 再 +1 = selfBudget(自身开销超预算降频的档位与当前秒累计,同属"自身开销"那一层);
 	// render 再 +1 = historyTimer(30 天聚合的独立 5 秒落盘定时器:与 flushTimer 同属"定时器接线");
 	// host +1 = armedProfiles(武装窗口从宿主取回的 profile 段,属于宿主数据);
 	// host 再 +2 = ambient(后台采样的宿主回执:开关 / 间隔 / 上次采到段 / 累计段数)+ ambientProfiles
 	//   (取回的段环,出包时挑重叠段)。两者都是宿主数据,与 armedProfiles 同一条。
 	[stateSlices.ui.length, stateSlices.render.length, stateSlices.watch.length, stateSlices.host.length],
-	[23, 58, 38, 18]);
+	[23, 59, 38, 18]);
 
 // ── 别名解析(见文件头 ①)──
 // 规则:别名只能指向**一片**(`= state.<片>`),不能指向整个 state / 解构整个 state(那样所有字段检查都会被绕过);
@@ -1201,9 +1202,16 @@ const newPieces = [
 	'function bundleMap(',
 	'const SELF_RING = ',
 	'const SELF_PHASE_RING = ',
+	'const SELF_PHASE_NAMES = ',
+	'const SELF_BUDGET_MS_PER_SEC = ',
+	'const SELF_BUDGET_OVER_SECONDS = ',
+	'const SELF_BUDGET_CALM_SECONDS = ',
+	'const SELF_BUDGET_LEVEL_MAX = ',
 	'function recordSelf(',
 	'function recordSelfPhase(',
 	'function selfPhaseStats(',
+	'function selfBudgetLevel(',
+	'function selfBudgetTick(',
 	'function selfStats(',
 	'function recorderText(',
 	'const LS_MAP = ',
@@ -1524,7 +1532,9 @@ const state = createState({ TALLY_TREND_SHORT_MS });
 		stressSelfTest, stressReport, captureReceiptText,
 		SELF_RING, recordSelf, selfStats, recorderText,
 		heapRateText,
-		SELF_PHASE_RING, recordSelfPhase, selfPhaseStats,
+		SELF_PHASE_RING, SELF_PHASE_NAMES, SELF_BUDGET_MS_PER_SEC, SELF_BUDGET_OVER_SECONDS,
+		SELF_BUDGET_CALM_SECONDS, SELF_BUDGET_LEVEL_MAX,
+		recordSelfPhase, selfPhaseStats, selfBudgetLevel, selfBudgetTick,
 		RING_PERSIST_MAX, RING_PERSIST_BUDGET, RING_ENVELOPE_OVERHEAD, persistTail, FLUSH_INTERVAL_MS,
 		DOM_SAMPLE_MS, DOM_SAMPLE_SLOW_MS, DOM_SAMPLE_BIG_NODES, domSampleInterval,
 		DICT, docLang, fallback, document, navigator,
@@ -1633,6 +1643,7 @@ const openBox = (() => {
 		extract(source, 'function cancelOpenCost('), extract(source, 'function finishOpenCost('),
 		extract(source, 'function openRowNode('), extract(source, 'function openCostMutations('),
 		extract(source, 'function scheduleOpenCheck('), extract(source, 'function openCostTick('),
+		extract(source, 'function openCostTickBody('),
 		extract(source, 'function startOpenCost('), extract(source, 'function onSessionRowClick('),
 		extract(source, 'function startOpenCostWatch('), extract(source, 'function stopOpenCostWatch('),
 		extract(source, 'function openCostStatus('),
@@ -1640,6 +1651,8 @@ const openBox = (() => {
 	return new Function('__machine', `
 		${machineBindings}
 		${openPieces}
+		const openCostRecorded = [];
+		const recordSelfPhase = (phase, ms) => { if (phase === 'openCost') openCostRecorded.push(ms); };
 		let nowValue = 1000;
 		let bumped = 0;
 		const cancelledRaf = [];
@@ -1706,12 +1719,14 @@ const openBox = (() => {
 				timers.length = 0;
 				rafQueue.length = 0;
 				observers.length = 0;
+				openCostRecorded.length = 0;
 			},
 			addRow(node) { rowNodes.push(node); return node; },
 			addContent(node) { contentNodes.push(node); return node; },
 			setNow(value) { nowValue = value; },
 			click(target) { onSessionRowClick({ target }); },
 			mutations(records) { const active = state.render.openCost.observer; if (active !== null) active.callback(records); },
+			openCostRecorded: () => openCostRecorded,
 			flushRaf() { const queue = rafQueue.splice(0); for (const fn of queue) fn(); },
 			runTimers() { for (const timer of timers) if (timer.cleared === false && timer.ran === false) { timer.ran = true; timer.fn(); } },
 			startWatch: startOpenCostWatch,
@@ -1812,6 +1827,23 @@ check('打开耗时(窗口):关 HUD(=stop)卸监听 + 断开 observer;再开能�
 		return [...stopped, b.listeners.length, b.listeners[0].capture];
 	})(),
 	[null, false, 0, 1, 'stopped', true, 1, true]);
+check('自计时:openCost 的 MutationObserver / rAF 回调也进 selfStats("openCost")',
+	(() => {
+		const b = openBox;
+		b.stopWatch();
+		b.reset();
+		b.startWatch();
+		const row = b.addRow(b.makeRow('s1', false));
+		b.click(row);
+		const node = b.addContent(b.makeContent('s1', 2000));
+		b.mutations([{ type: 'childList', addedNodes: [node] }]);
+		row.selected = true;
+		b.mutations([{ type: 'attributes', addedNodes: [] }]);
+		b.flushRaf();
+		const rec = b.openCostRecorded();
+		return [rec.length >= 3, rec.every((ms) => typeof ms === 'number' && ms >= 0)];
+	})(),
+	[true, true]);
 
 // ── C2:i18n(兜底跟文档语言 + 词典同源)──────────────────────────────
 check('C2:两本字典键集合完全一致(成对改的机器检查)',
@@ -3684,6 +3716,8 @@ const watchPieces = [
 	extract(source, 'function saveSessionBaseline('),
 	extract(source, 'function sessionBaselines('),
 	extract(source, 'function watchInteraction('),
+	line('const SELF_PHASE_RING = '),
+	extract(source, 'function recordSelfPhase('),
 	extract(source, 'function startInteractions('),
 	`${extract(source, 'const scriptTallyCache = ')};`,
 	// 可疑脚本那一块最多列几条 —— 守夜盒的 evidenceScope 要用
@@ -3784,6 +3818,8 @@ const watchPieces = [
 	// 事故包带记录器自身开销(context.recorder):capabilityMissing 会读 selfStats —— 少一个就
 	// 只在守夜盒里 ReferenceError(各盒子的 pieces 列表与桩必须同步,见 AGENTS §3)
 	extract(source, 'function percentile('),
+	line('const SELF_PHASE_NAMES = '),
+	line('const SELF_BUDGET_MS_PER_SEC = '),
 	extract(source, 'function selfPhaseStats('),
 	extract(source, 'function selfStats('),
 	// 诊断上下文 + 历史帧数据层(实时 / 历史两支的分流点)
@@ -4062,7 +4098,16 @@ const watchBox = new Function('__machine', `
 				sampleTick: { ring: [], at: 0, count: 0, max: 0 },
 				sampleDom: { ring: [], at: 0, count: 0, max: 0 },
 				flush: { ring: [], at: 0, count: 0, max: 0 },
+				saveHistory: { ring: [], at: 0, count: 0, max: 0 },
+				probeLink: { ring: [], at: 0, count: 0, max: 0 },
+				longTask: { ring: [], at: 0, count: 0, max: 0 },
+				loaf: { ring: [], at: 0, count: 0, max: 0 },
+				event: { ring: [], at: 0, count: 0, max: 0 },
+				domWatch: { ring: [], at: 0, count: 0, max: 0 },
+				visibility: { ring: [], at: 0, count: 0, max: 0 },
+				openCost: { ring: [], at: 0, count: 0, max: 0 },
 			},
+			selfBudget: { level: 0, overSeconds: 0, calmSeconds: 0, lastMs: 0, msPerSec: 0 },
 			bundleKeys: new Set(),
 			longTasks: [],
 			ltSeq: 0, ltDropped: 0,
@@ -5521,7 +5566,7 @@ check('A1:事故包带 evidence.recorder,结构与整机导出件一致(p99 / �
 	watch.state.render.selfCount = savedCount;
 	watch.state.render.selfMax = savedMax;
 	return out;
-})(), ['max,p99,phases,samples', true, 0.3, 0.3, 3]);
+})(), ['budget,max,p99,phases,samples', true, 0.3, 0.3, 3]);
 check('A1:有样本之后 missing 不再含 recorder-cost(旧口径"没带在这份包里"已删)', (() => {
 	const saved = watch.state.render.selfRing.slice();
 	const savedCount = watch.state.render.selfCount;
@@ -7082,13 +7127,15 @@ watch.clearTally();
 		let lastFrameWallAt = 0;
 		let hiddenSince = 0;
 		const hiddenRanges = [];
+		const recorded = [];
+		const recordSelfPhase = (phase, ms) => recorded.push([phase, ms]);
 		${line('const HIDDEN_RANGE_MAX')}
 		${extract(source, 'function visibilityTrackStart()')}
 		${extract(source, 'function visibilityTrackStop()')}
 		${extract(source, 'function rememberVisibility()')}
 		return {
 			start: visibilityTrackStart, stop: visibilityTrackStop, remember: rememberVisibility,
-			ranges: () => hiddenRanges, hiddenSince: () => hiddenSince,
+			ranges: () => hiddenRanges, hiddenSince: () => hiddenSince, recorded: () => recorded,
 		};
 	`);
 	const visListeners = new Set();
@@ -7113,6 +7160,8 @@ watch.clearTally();
 	vis.remember();
 	check('可见性:visible→hidden→visible 恰好记 1 段,区间就是隐藏的那段时间',
 		[vis.ranges().length, vis.ranges()[0]?.from, vis.ranges()[0]?.to], [1, 2000, 5000]);
+	check('自计时:visibilitychange 回调也记进 selfStats("visibility")',
+		[vis.recorded().length, vis.recorded().every((row) => row[0] === 'visibility')], [2, true]);
 	vis.remember();
 	vis.remember();
 	check('可见性:连续 visible 不新增区间,hiddenSince 也已复位',
@@ -7176,17 +7225,22 @@ watch.clearTally();
 	const runStart = new Function('natives', 'state', 'performance', 'RTT_INTERVAL_MS', 'LOAD_INTERVAL_MS', 'stubs', `
 		${line('const FLUSH_INTERVAL_MS')}
 		${line('const HISTORY_FLUSH_MS')}
-		const { sampleTick, sampleDom, scheduleDomSample, flush, saveHistory, frame, probeLink, applyProbeState, visibilityTrackStart,
+		const { sampleTick, sampleDom, scheduleDomSample, flush, saveHistory, historyTick, loadProbeTick, frame, probeLink, applyProbeState, visibilityTrackStart,
 			startLongTask, startLoaf, startInteractions, startDomWatch, startOpenCostWatch, startHostAmbient } = stubs;
 		${extract(source, 'function start()')}
 		start();
 	`);
+	stubs.historyTick = () => {};
+	stubs.loadProbeTick = () => {};
 	runStart(natives, startState, { now: () => 0 }, 10000, 60000, stubs);
 	check('常开:start() 接的常开周期是 1s 采样 / 60s 落盘(DOM 采样不再用 setInterval)',
 		intervals.slice(0, 2).map((row) => row.ms), [1000, 60000]);
-	const historyWired = intervals.filter((row) => row.fn === stubs.saveHistory);
+	const historyWired = intervals.filter((row) => row.fn === stubs.historyTick);
 	check('常开:30 天聚合走独立的 5 秒定时器,不搭 60 秒的 ring flush',
 		[historyWired.map((row) => row.ms), intervals[1]?.ms], [[5000], 60000]);
+	check('常开:吞吐探针走可降频的 loadProbeTick(宿主 rtt 仍直接 probeLink)',
+		[intervals.filter((row) => row.fn === stubs.loadProbeTick).map((row) => row.ms),
+			intervals.find((row) => row.ms === 10000)?.fn.toString().includes("probeLink('rtt')")], [[60000], true]);
 	const flushWired = intervals[1]?.fn;
 	if (typeof flushWired === 'function') flushWired();
 	check('常开:1s→sampleTick、60s→flush(false);DOM 先量一次再交给自适应调度',
@@ -7325,8 +7379,15 @@ watch.clearTally();
 		[bounded.length > 0, boundedText.length <= 300, bounded[bounded.length - 1]?.t, bounded[0]?.t > 0],
 		[true, true, 49, true]);
 
-	// 自计时:frame 之外的三个分相(常开档真正的成本)也要有读数,不再只报 rAF。
-	for (const phase of ['sampleTick', 'sampleDom', 'flush']) {
+	// 自计时:start() 装的全部常开回调(frame 之外)都要有分相读数,不再只报 rAF / 三个定时器。
+	const phaseNames = box.SELF_PHASE_NAMES;
+	check('自计时:state 的 selfPhases 与 selfStats().phases 是同一份全量分相清单',
+		[phaseNames.length, phaseNames.slice().sort().join(',') === Object.keys(box.state.render.selfPhases).sort().join(','),
+			phaseNames.slice().sort().join(',') === Object.keys(box.selfStats().phases).filter((k) => k !== 'frame').sort().join(',')],
+		[11, true, true]);
+	check('自计时:11 个常开分相都在源码里真调 recordSelfPhase(只包 frame / 三个定时器会红)',
+		phaseNames.map((phase) => allSource.includes(`recordSelfPhase('${phase}'`)), Array(11).fill(true));
+	for (const phase of phaseNames) {
 		box.state.render.selfPhases[phase] = { ring: [], at: 0, count: 0, max: 0 };
 	}
 	for (const ms of [1, 2, 3]) box.recordSelfPhase('sampleTick', ms);
@@ -7338,9 +7399,68 @@ watch.clearTally();
 			phases.sampleDom.samples, phases.sampleDom.p99,
 			phases.flush.samples, phases.flush.max, phases.frame !== undefined],
 		[3, 3, 3, 1, 4.6, 1, 7.9, true]);
-	check('自计时:三个常开回调都真的调 recordSelfPhase(只包 frame 会红)',
-		['sampleTick', 'sampleDom', 'flush'].map((phase) => source.includes(`recordSelfPhase('${phase}'`)),
-		[true, true, true]);
+	// 预算闭环:连续 3 秒超预算降 1 档,再 3 秒降 2 档;连续 30 秒在预算内逐级升回。
+	const budget = box.state.render.selfBudget;
+	const resetBudget = () => { budget.level = 0; budget.overSeconds = 0; budget.calmSeconds = 0; budget.lastMs = 0; };
+	resetBudget();
+	for (let i = 0; i < 3; i += 1) { budget.lastMs = box.SELF_BUDGET_MS_PER_SEC + 1; box.selfBudgetTick(); }
+	const level1 = budget.level;
+	for (let i = 0; i < 3; i += 1) { budget.lastMs = box.SELF_BUDGET_MS_PER_SEC + 1; box.selfBudgetTick(); }
+	const level2 = budget.level;
+	for (let i = 0; i < box.SELF_BUDGET_CALM_SECONDS; i += 1) { budget.lastMs = 1; box.selfBudgetTick(); }
+	const calm1 = budget.level;
+	for (let i = 0; i < box.SELF_BUDGET_CALM_SECONDS; i += 1) { budget.lastMs = 1; box.selfBudgetTick(); }
+	const calm0 = budget.level;
+	check('自计时:超预算快降(3 秒一档、封顶 2 档)、回到预算内慢升(30 秒一档)',
+		[level1, level2, calm1, calm0, box.selfStats().budget.budgetMs],
+		[1, 2, 1, 0, box.SELF_BUDGET_MS_PER_SEC]);
+	check('自计时:selfStats().budget 如实报档位与当前每秒耗时,capabilities.selfCost 同源',
+		(() => {
+			budget.level = 1; budget.msPerSec = 30.5;
+			const stats = box.selfStats();
+			const out = [stats.budget.throttled, stats.budget.msPerSec, stats.budget.level];
+			resetBudget();
+			return out;
+		})(), [true, 30.5, 1]);
+	check('自计时:降频真作用到 DOM 采样间隔(1 档 ×2、2 档 ×4)',
+		[0, 1, 2].map((level) => box.domSampleInterval(100, false, level)), [2000, 4000, 8000]);
+
+	// 周期落盘与吞吐探针的降频闭环:抽真函数,不靠文本匹配断言"有包一层"
+	const histCalls = [];
+	const makeHistoryTick = (level) => {
+		return new Function('saveHistory', 'recordSelfPhase', 'selfBudgetLevel', `
+			let historyTickAt = 0;
+			${line('const SELF_BUDGET_LEVEL_MAX = ')}
+			${extract(source, 'function historyTick()')}
+			return historyTick;
+		`)(() => histCalls.push('save'), (phase, ms) => histCalls.push([phase, ms]), () => level);
+	};
+	makeHistoryTick(0)();
+	check('自计时:saveHistory 周期回调进 selfStats("saveHistory") 且带真实耗时',
+		[histCalls[0], histCalls[1][0], typeof histCalls[1][1]], ['save', 'saveHistory', 'number']);
+	histCalls.length = 0;
+	const throttledHist = makeHistoryTick(1);
+	for (let i = 0; i < 4; i += 1) throttledHist();
+	check('自计时:1 档时周期落盘跳拍(4 次只写 2 次,force 路径不受影响)',
+		histCalls.filter((row) => row === 'save').length, 2);
+	const loadCalls = [];
+	const makeLoadTick = (level) => {
+		return new Function('probeLink', 'selfBudgetLevel', `
+			let loadProbeTickAt = 0;
+			${line('const SELF_BUDGET_LEVEL_MAX = ')}
+			${extract(source, 'function loadProbeTick()')}
+			return loadProbeTick;
+		`)(() => loadCalls.push('load'), () => level);
+	};
+	const loadTick0 = makeLoadTick(0);
+	const loadTick1 = makeLoadTick(1);
+	const loadTick2 = makeLoadTick(2);
+	loadTick0();
+	loadTick1();
+	loadTick2();
+	loadTick2();
+	check('自计时:吞吐探针只在 2 档隔拍降频(0/1 档照常测,宿主 rtt 不降频)',
+		loadCalls.length, 3);
 
 	// DOM 采样:规则抽成纯函数;折叠态 / >5k 节点降到 10 秒,采样序列语义不变。
 	check('DOM 采样:默认 2 秒,>5k 节点降到 10 秒(边界 5000 仍 2 秒)',
@@ -7351,11 +7471,13 @@ watch.clearTally();
 
 	const scheduled = [];
 	let domSamples = 0;
-	const schedState = { render: { on: true, domTimer: 0, dom: { total: 0 } }, ui: { collapsed: false } };
+	const schedState = { render: { on: true, domTimer: 0, dom: { total: 0 }, selfBudget: { level: 0 } }, ui: { collapsed: false } };
 	const makeSchedule = new Function('state', 'natives', 'sampleDom', `
 		${line('const DOM_SAMPLE_MS')}
 		${line('const DOM_SAMPLE_SLOW_MS')}
 		${line('const DOM_SAMPLE_BIG_NODES')}
+		${line('const SELF_BUDGET_LEVEL_MAX = ')}
+		function selfBudgetLevel() { return state.render.selfBudget.level; }
 		${extract(source, 'function domSampleInterval(')}
 		${extract(source, 'function scheduleDomSample(')}
 		return scheduleDomSample;
