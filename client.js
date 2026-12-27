@@ -471,7 +471,7 @@ window.__ModuleLoader__.load({
 			if (hostApi !== null) return Promise.resolve(hostApi);
 			return require.async('./client.host.js').then((module) => {
 				hostApi = module.createHost({
-					state, natives, round1, percentile, clock, translate, bump,
+					state, natives, round1, percentile, clock, translate: (key) => translate(key), bump,
 					markDirty: () => { dirty = true; }, markResolved, primeBundleMaps,
 					setDeep, stop, applyProbeState, fetchJsonWithin, fetchFailureText, isAbortError,
 					machines: machinesApi, recordSelfPhase,
@@ -4015,7 +4015,9 @@ window.__ModuleLoader__.load({
 				// 整数 px + 整数权重:11.5px / 650 这种分数值在 125%~150% 显示缩放下会被
 				// 浏览器合成加粗并重新栅格化,观感发糊 —— "糊糊的"最常见的来源。
 				font: `13px/1.5 ${UI_FONT}`,
-				background: 'var(--dsw-alias-bg-overlay)', color: 'var(--dsw-alias-label-primary)',
+				// 深色浮层用 bg-layer-1:宿主灰底 overlay 上语义色对比度只有 2.0–2.7,
+				// 低一档之后卡片/分段控件还能用 layer-2 / overlay 拉开层次,语义色全过 5.0。
+				background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
 				border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 12,
 				boxShadow: '0 10px 30px rgba(0,0,0,.28)', boxSizing: 'border-box',
 				...(open
@@ -4166,7 +4168,10 @@ window.__ModuleLoader__.load({
 			tabs: { display: 'flex', alignItems: 'center', gap: 2, marginTop: 8, borderBottom: '1px solid var(--dsw-alias-border-l2)' },
 			tab: {
 				font: 'inherit', fontSize: 11, padding: '2px 6px 6px', border: 0, background: 'transparent',
-				color: 'var(--dsw-alias-label-secondary)', borderBottom: '2px solid transparent', marginBottom: -1,
+				// 用长写而不是 borderBottom 简写:React 从 tabOn 的 borderBottomColor 切回来时
+				// 会清掉简写展开出的 color,旧激活页签于是掉回 currentcolor 留一条白线。
+				color: 'var(--dsw-alias-label-secondary)', borderBottomWidth: 2, borderBottomStyle: 'solid',
+				borderBottomColor: 'transparent', marginBottom: -1,
 				cursor: 'pointer', whiteSpace: 'nowrap', flex: '0 0 auto',
 			},
 			tabOn: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, borderBottomColor: 'var(--dsw-alias-label-primary)' },
@@ -4533,7 +4538,8 @@ window.__ModuleLoader__.load({
 				// 要覆盖它必须 `!important`。这是有意为之的例外,不是懒得改行内。
 				style.textContent = [
 					`#${ROOT_ID} button { transition: border-color .12s ease, color .12s ease; }`,
-					`#${ROOT_ID} button:hover:not(:disabled) { border-color: var(--dsw-alias-state-business-primary) !important; color: var(--dsw-alias-state-business-primary) !important; }`,
+					// 页签不参与这条:它的底边本来就是透明/高亮两态,统一染边会给非当前页签多出一条假下划线
+					`#${ROOT_ID} button:not(.ptab):hover:not(:disabled) { border-color: var(--dsw-alias-state-business-primary) !important; color: var(--dsw-alias-state-business-primary) !important; }`,
 					// 图标按钮没有边框,那条 hover 只把图标染蓝;给它一块底色更像"可点"。
 					`#${ROOT_ID} button.picon:hover:not(:disabled) { color: var(--dsw-alias-label-primary) !important; background: var(--dsw-alias-bg-layer-2); }`,
 					// 页签:悬停只提亮文字,不染成业务蓝(它不是在"触发动作",是在"换一副数据")。
