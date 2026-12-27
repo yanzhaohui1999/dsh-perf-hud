@@ -3408,13 +3408,12 @@ const chunkSources = {
 	'client.state-machine.js': machineSource,
 	'client.state.js': stateChunkSource,
 };
-const depsObjKeysAt = (marker) => {
+const depsObjTextAt = (marker) => {
 	const at = source.indexOf(marker);
-	if (at === -1) return [];
+	if (at === -1) return '';
 	const open = source.indexOf('{', at);
 	let depth = 0;
 	let quote = null;
-	let end = -1;
 	for (let i = open; i < source.length; i += 1) {
 		const ch = source[i];
 		if (quote !== null) {
@@ -3425,11 +3424,15 @@ const depsObjKeysAt = (marker) => {
 		if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
 		if (ch === '/' && source[i + 1] === '/') { i = source.indexOf('\n', i); if (i === -1) break; continue; }
 		if (ch === '{') depth += 1;
-		else if (ch === '}') { depth -= 1; if (depth === 0) { end = i; break; } }
+		else if (ch === '}') { depth -= 1; if (depth === 0) return source.slice(open + 1, i); }
 	}
-	if (end === -1) return [];
+	return '';
+};
+const depsObjKeysAt = (marker) => {
+	const body = depsObjTextAt(marker);
+	if (body === '') return [];
 	const keys = [];
-	for (const item of source.slice(open + 1, end).replace(/\/\/[^\n]*/g, '').split(',')) {
+	for (const item of body.replace(/\/\/[^\n]*/g, '').split(',')) {
 		const clean = item.trim();
 		const match = clean.match(/^(?:\.\.\.services\(\)\.(collect|attribute|host|storage|view)|([A-Za-z_$][\w$]*))(?:\s*:.*)?$/);
 		if (match) keys.push(match[1] ? '...' : match[2]);
@@ -3462,6 +3465,10 @@ check('八个分片工厂解构的每个依赖,client.js 的调用点都真传�
 	[8, []]);
 check('服务对象里的每个键都至少被一个分片解构(无死依赖键)',
 	serviceDepKeys.filter((key) => Object.values(chunkDepAudit).every((entry) => entry.needed.includes(key) === false)), []);
+// 词典是晚绑定的(loadI18n / locale.bind 在分片加载之后才生效):按值传 `translate` 会给分片
+// 钉死初值 `(key) => key`,宿主分片里 22 处文案于是永远露出 ambientOff / ambientEvery 这类原生键。
+check('传给分片工厂的 translate 都是活闭包(按值传 = 宿主文案露出 i18n key)',
+	chunkDepPairs.filter(([, , marker]) => /(?:^|,)\s*translate\s*(?:,|$)/m.test(depsObjTextAt(marker))).map(([, file]) => file), []);
 
 // 状态机调用面守卫:搬进 client.state-machine.js 的函数,client.js 若直接调用必须有同步包装。
 // 起因:armedTickDue 漏包装,武装窗口一开 frame() 下一帧就 ReferenceError,而正则只核调用文本。
