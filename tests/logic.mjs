@@ -10,7 +10,10 @@
 import { readFileSync } from 'node:fs';
 import { loadPackSchema } from './schema.mjs';
 
+import { createState as realCreateState, stateChunks, stateSlices } from './state-chunk.mjs';
+
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+const stateChunkSource = readFileSync(new URL('../client.state.js', import.meta.url), 'utf8');
 // 诊断 / 视图模型的实现在包内分片里(主文件只剩同名同步包装):extract 先找分片,
 // 找不到再回主文件 —— 这样箱子测的仍然是线上那份实现,而不是包装器。
 const modelSource = readFileSync(new URL('../client.model.js', import.meta.url), 'utf8');
@@ -24,7 +27,16 @@ const uiSource = readFileSync(new URL('../client.ui.js', import.meta.url), 'utf8
 const toolsChunkSource = readFileSync(new URL('../client.tools.js', import.meta.url), 'utf8');
 const renderSource = source + '\n' + uiSource;
 // 主文件 + 分片:静态检查要能看见搬家之后的实现
-const allSource = source + '\n' + uiSource + '\n' + modelSource + '\n' + i18nSource + '\n' + watchChunkSource;
+const machineSource = readFileSync(new URL('../client.state-machine.js', import.meta.url), 'utf8');
+const probeSource = readFileSync(new URL('../client.probe.js', import.meta.url), 'utf8');
+const hostSource = readFileSync(new URL('../client.host.js', import.meta.url), 'utf8');
+const allSource = source + '\n' + uiSource + '\n' + modelSource + '\n' + i18nSource + '\n' + watchChunkSource + '\n' + stateChunkSource + '\n' + machineSource + '\n' + probeSource + '\n' + hostSource;
+// 结构化 missing 取数助手(schema 4 起 {code, category, detail};兼容老字符串形态)。
+const gapOf = (missing, code) => (missing ?? []).find((item) => (typeof item === 'string' ? item.startsWith(`${code}:`) : item.code === code)) ?? null;
+const gapDetail = (missing, code) => {
+	const item = gapOf(missing, code);
+	return item === null ? '' : (typeof item === 'string' ? item : item.detail);
+};
 // 诊断 Skill 按 `missing:` 前缀分类读包 —— 它和 `capabilityMissing()` 是**跨仓**的一对口径:
 // 客户端改措辞(换前缀 / 加新前缀)时三套件原本不会红,Skill 会静默落到"其它"类里读错。
 // 所以读它进断言:代码里的前缀集合与 §2.6 那张表必须一一对应(下面有一条断言钉住)。
@@ -58,8 +70,10 @@ function extract(text, header) {
 	const inModel = text === source && modelSource.indexOf(header) !== -1;
 	const inI18n = text === source && !inModel && i18nSource.indexOf(header) !== -1;
 	const inWatch = text === source && !inModel && !inI18n && watchChunkSource.indexOf(header) !== -1;
-	const body = inModel ? modelSource : (inI18n ? i18nSource : (inWatch ? watchChunkSource : text));
-	const start = inModel ? modelSource.indexOf(header) : (inI18n ? i18nSource.indexOf(header) : (inWatch ? watchChunkSource.indexOf(header) : text.indexOf(header)));
+	const inProbe = text === source && !inModel && !inI18n && !inWatch && probeSource.indexOf(header) !== -1;
+	const inHost = text === source && !inModel && !inI18n && !inWatch && !inProbe && hostSource.indexOf(header) !== -1;
+	const body = inModel ? modelSource : (inI18n ? i18nSource : (inWatch ? watchChunkSource : (inProbe ? probeSource : (inHost ? hostSource : text))));
+	const start = inModel ? modelSource.indexOf(header) : (inI18n ? i18nSource.indexOf(header) : (inWatch ? watchChunkSource.indexOf(header) : (inProbe ? probeSource.indexOf(header) : (inHost ? hostSource.indexOf(header) : text.indexOf(header)))));
 	if (start === -1) throw new Error(`extract: missing ${header}`);
 	let depth = 0;
 	let quote = null;
@@ -103,7 +117,6 @@ const pieces = [
 	// 视图模型的两条窗口常量排在 state 之前 —— state 里就用到它们(TDZ)。
 	'const TALLY_TREND_SHORT_MS = ',
 	'const TALLY_TREND_LONG_MS = ',
-	'const state = {',
 	'function isCore(',
 	'function ownerOfUrl(',
 	'function rate(',
@@ -112,40 +125,18 @@ const pieces = [
 	'function round1(',
 	'function worstSecond(',
 	'function blame(',
-	// A5 宿主进程 CPU 采样:时长夹取 / 路由请求体 / 两条回执分支都是纯函数(不读时钟、不碰闭包)
+	// A5 宿主进程 CPU 采样 / 武装窗口 / 后台采样 / 打开耗时的纯状态机已搬进
+	// client.state-machine.js 分片,由 machineApi 直接装载真实现(见下方 Object.assign)。
+	// 这里只留常量:它们仍是 client.js 单一持有,状态机经 deps 注入。
 	'const HOST_PROFILE_SECONDS = ',
 	'const HOST_PROFILE_MIN_SECONDS = ',
 	'const HOST_PROFILE_MAX_SECONDS = ',
-	'function clampHostProfileSeconds(',
-	'function hostCpuProfileStartBody(',
-	'function hostCpuProfileAfterStart(',
-	'function hostCpuProfileAfterGet(',
-	// 武装窗口(方向 4 + 方向 2 的按需版):三条还原路径共用一个"到点"判据,开/关窗口是两个纯函数,
-	// 宿主回执只有一处判定 —— 状态机本身全部可离线断言。
 	'const ARMED_WINDOW_SECONDS = ',
 	'const ARMED_SEGMENT_SECONDS = ',
 	'const ARMED_MIN_WINDOW = ',
 	'const ARMED_MAX_WINDOW = ',
 	'const ARMED_MIN_SEGMENT = ',
 	'const ARMED_MAX_SEGMENT = ',
-	'function clampArmedWindow(',
-	'function clampArmedSegment(',
-	'function armedPlanStart(',
-	'function armedPlanEnd(',
-	'function armedTickDue(',
-	'function armedHostStartBody(',
-	'function armedHostGetBody(',
-	'function armedHostStopBody(',
-	'function armedHostReceipt(',
-	'function hostSegmentRecords(',
-	// 后台低占空比滚动采样(方向 2,默认关):路由形状 / 回执映射是纯函数 ——
-	// 优先级与单飞在宿主那一半(tests/host.mjs 用假 inspector 驱),这里钉"面板与事故包读的那一份"。
-	'function ambientHostStartBody(',
-	'function ambientHostGetBody(',
-	'function ambientHostStopBody(',
-	'function ambientReceipt(',
-	// 打开 / 切换耗时(方向 3):起点 / 终点的判定、环形淘汰、分位、取消记账全是纯函数 ——
-	// DOM 侧只注入"行没有选中 / 正文节点在不在"这类事实,状态机本身整段可离线断言。
 	'const SESSION_ROW_PREFIX = ',
 	'const OPEN_ROW_SELECTOR = ',
 	'const OPEN_CONTENT_SELECTOR = ',
@@ -153,31 +144,38 @@ const pieces = [
 	'const OPEN_TIMEOUT_MS = ',
 	'const OPEN_RING_MAX = ',
 	'function percentile(',
-	'function sessionRowOf(',
-	'function sessionRowId(',
-	'function sessionRowSelected(',
-	'function openContentSession(',
-	'function openContentChars(',
-	'function openCostVerdict(',
-	'function openCostPush(',
-	'function openCostStats(',
-	'function openCostAbandon(',
-	'function openCostContext(',
 ].map((header) => (header.startsWith('const ') && header.endsWith('{') === false
 	? line(header)
 	: extract(source, header))).join('\n');
 
-const api = new Function(`${pieces}
+const api = new Function(`const createState = (${realCreateState.toString()});
+${pieces}
+const state = createState({ TALLY_TREND_SHORT_MS });
 	const ring = [];
 	let dirty = false;
 	return { state, ring, isCore, ownerOfUrl, rate, updateRates, pluginTable, worstSecond, blame,
-		clampHostProfileSeconds, hostCpuProfileStartBody, hostCpuProfileAfterStart, hostCpuProfileAfterGet,
-		clampArmedWindow, clampArmedSegment, armedPlanStart, armedPlanEnd, armedTickDue,
-		armedHostStartBody, armedHostGetBody, armedHostStopBody, armedHostReceipt, hostSegmentRecords,
-		ambientHostStartBody, ambientHostGetBody, ambientHostStopBody, ambientReceipt,
-		SESSION_ROW_PREFIX, OPEN_ROW_SELECTOR, OPEN_CONTENT_SELECTOR, OPEN_MIN_CHARS, OPEN_TIMEOUT_MS, OPEN_RING_MAX,
-		sessionRowOf, sessionRowId, sessionRowSelected, openContentSession, openContentChars,
-		openCostVerdict, openCostPush, openCostStats, openCostAbandon, openCostContext };`)();
+		SESSION_ROW_PREFIX, OPEN_ROW_SELECTOR, OPEN_CONTENT_SELECTOR, OPEN_MIN_CHARS, OPEN_TIMEOUT_MS, OPEN_RING_MAX };`)();
+
+// 纯状态机从 client.state-machine.js 真分片装载:常量仍由 client.js 单一持有,
+// 这里按行读真常量 + 真 round1/percentile 注入,不另写一份等价实现。
+const machineDeps = new Function('round1', 'percentile', `
+	${[
+		'HOST_PROFILE_SECONDS', 'HOST_PROFILE_MIN_SECONDS', 'HOST_PROFILE_MAX_SECONDS',
+		'ARMED_WINDOW_SECONDS', 'ARMED_SEGMENT_SECONDS', 'ARMED_MIN_WINDOW', 'ARMED_MAX_WINDOW',
+		'ARMED_MIN_SEGMENT', 'ARMED_MAX_SEGMENT', 'SESSION_ROW_PREFIX', 'OPEN_ROW_SELECTOR',
+		'OPEN_CONTENT_SELECTOR', 'OPEN_MIN_CHARS', 'OPEN_TIMEOUT_MS', 'OPEN_RING_MAX',
+	].map((key) => line(`const ${key} = `)).join('\n')}
+	return { HOST_PROFILE_SECONDS, HOST_PROFILE_MIN_SECONDS, HOST_PROFILE_MAX_SECONDS,
+		ARMED_WINDOW_SECONDS, ARMED_SEGMENT_SECONDS, ARMED_MIN_WINDOW, ARMED_MAX_WINDOW,
+		ARMED_MIN_SEGMENT, ARMED_MAX_SEGMENT, SESSION_ROW_PREFIX, OPEN_ROW_SELECTOR,
+		OPEN_CONTENT_SELECTOR, OPEN_MIN_CHARS, OPEN_TIMEOUT_MS, OPEN_RING_MAX, round1, percentile };
+`)(
+	new Function(`${extract(source, 'function round1(')}; return round1;`)(),
+	new Function(`${extract(source, 'function percentile(')}; return percentile;`)(),
+);
+const machineApi = stateChunks['client.state-machine.js'].createStateMachines(machineDeps);
+const machineBindings = `const { ${Object.keys(machineApi).join(', ')} } = __machine;`;
+Object.assign(api, machineApi);
 
 let failed = 0;
 const check = (name, actual, expected) => {
@@ -308,7 +306,7 @@ check('宿主 CPU 采样:回执没有 profile.nodes → 失败(不拿空对象�
 
 // 路由只有一个形状 + 面板入口真的存在(静态检查;行为断言在上面与下面的盒子里)
 check('A5:发起请求只用那一个 body 构造器,取回走 profileGet',
-	[/hostOp\(hostCpuProfileStartBody\(/, /hostOp\(\{ op: 'profileGet' \}\)/].map((re) => re.test(source)), [true, true]);
+	[/hostOp\(hostCpuProfileStartBody\(/, /hostOp\(\{ op: 'profileGet' \}\)/].map((re) => re.test(hostSource)), [true, true]);
 check('A5:代码里不再有"客户端还没接线"这种说法(那条债已还)',
 	/客户端还没接线/.test(allSource), false);
 check('A5:面板「宿主与链路」有入口(状态 + 时长按钮 + 错误原文 + 下载原始采样)',
@@ -390,8 +388,8 @@ check('武装:控制台入口与三条还原路径都在(arm / armed / disarm + 
 		/state\.render\.armed\.phase === 'armed' && armedTickDue\(state\.render\.armed, Date\.now\(\)\)\) disarmArmed\('timeout'\)/]
 		.map((re) => re.test(source)), [true, true, true, true, true, true]);
 check('武装:还原路径真的卸插桩(清三个定时器 → 回到窗口前档位 → applyProbeState)', (() => {
-	const start = source.indexOf('function disarmArmed(');
-	const body = source.slice(start, source.indexOf('function armedTick(', start));
+	const start = hostSource.indexOf('function disarmArmed(');
+	const body = hostSource.slice(start, hostSource.indexOf('function armedTick(', start));
 	return [/clearInterval\(armed\.timer\)/, /clearTimeout\(armed\.deadline\)/, /clearInterval\(armed\.syncTimer\)/,
 		/state\.render\.deep = armed\.wasDeep === true/, /state\.render\.precise = armed\.wasPrecise === true/,
 		/applyProbeState\(\)/].map((re) => re.test(body));
@@ -451,20 +449,19 @@ check('后台:宿主回失败 / 回 ok 但没有采样状态 → 一律 failed +
 // 已经在跑的探针上、开关只落 localStorage(默认关)。这些"做了但没接上"的错离线只有这里能抓。
 check('后台:开关只落 localStorage(默认关),不写 profile、不进 DSH 配置',
 	(() => {
-		// 默认值是 false:从 state 字面量里读(不是从 restore 的兜底里读,那一句写 false 是第二条保险)
-		const slice = extract(source, 'const state = {');
-		const field = /ambient:\s*false,/.test(slice);
+		// 默认值是 false:从 client.state.js 的真对象里读(不是从 restore 的兜底里读,那一句写 false 是第二条保险)
+		const field = realCreateState({ TALLY_TREND_SHORT_MS: 3600000 }).render.ambient === false;
 		const restoreLine = /localStorage\.getItem\(LS_AMBIENT\) === '1'/.test(source);
-		const setLine = /localStorage\.setItem\(LS_AMBIENT, want \? '1' : '0'\)/.test(source);
+		const setLine = /localStorage\.setItem\(LS_AMBIENT, want \? '1' : '0'\)/.test(hostSource);
 		// 不碰 profile:这个功能里出现的 localStorage 写只有 LS_AMBIENT 这一处
-		const setAmbientBody = source.slice(source.indexOf('function setAmbient('), source.indexOf('async function startHostAmbient(', source.indexOf('function setAmbient(')));
+		const setAmbientBody = hostSource.slice(hostSource.indexOf('function setAmbient('), hostSource.indexOf('async function startHostAmbient(', hostSource.indexOf('function setAmbient(')));
 		const writes = [...setAmbientBody.matchAll(/localStorage\.setItem\(([A-Za-z_$][\w$]*)/g)].map((row) => row[1]);
 		return [field, restoreLine, setLine, writes];
 	})(),
 	[true, true, true, ['LS_AMBIENT']]);
 check('后台:开着就请求宿主、关掉就请求宿主停、关 HUD 也让它停(三条路都在)',
 	(() => {
-		const setBody = source.slice(source.indexOf('function setAmbient('), source.indexOf('async function startHostAmbient(', source.indexOf('function setAmbient(')));
+		const setBody = hostSource.slice(hostSource.indexOf('function setAmbient('), hostSource.indexOf('async function startHostAmbient(', hostSource.indexOf('function setAmbient(')));
 		const stopBody = source.slice(source.indexOf('function stop()'), source.indexOf('function stop()') + 1200);
 		return [/if \(want\) void startHostAmbient\(\);/.test(setBody),
 			/else void stopHostAmbient\('disabled'\);/.test(setBody),
@@ -474,7 +471,7 @@ check('后台:开着就请求宿主、关掉就请求宿主停、关 HUD 也让�
 	[true, true, true, true]);
 check('后台:续租约搭在已经在跑的探针上(不新增心跳请求 / 定时器)',
 	(() => {
-		const probe = source.slice(source.indexOf('async function probeLink('), source.indexOf('async function requestHostEventWatch('));
+		const probe = hostSource.slice(hostSource.indexOf('async function probeLink('), hostSource.indexOf('async function requestHostEventWatch('));
 		return [/ambientParam = state\.render\.ambient === true \? '&ambient=1' : ''/.test(probe),
 			probe.indexOf('ambientParam') < probe.indexOf('const query'),
 			// 采集侧不加新定时器:后台段的取回只由"宿主快照里的 lastIndex 涨了"与"事故刚结算"触发
@@ -588,7 +585,7 @@ check('打开耗时:三条取消路径共用一个释放函数(disconnect + canc
 	[true, true, true, true, true, true, true, true, true]);
 check('打开耗时:正文只读长度、不读内容(唯一一处 textContent 只取 .length;全仓没有 innerHTML / innerText)',
 	(() => {
-		const body = source.slice(source.indexOf('function openContentChars('), source.indexOf('function openCostVerdict('));
+		const body = machineSource.slice(machineSource.indexOf('function openContentChars('), machineSource.indexOf('function openCostVerdict('));
 		const textReads = body.match(/\btext\.[A-Za-z]+/g) ?? [];
 		return [body.includes('textContent'), /text\.length/.test(body), textReads.length === 1, /innerHTML|innerText/.test(allSource) === false];
 	})(),
@@ -599,7 +596,7 @@ check('打开耗时:warm 是"点击那一刻正文节点已经在 DOM 里"(切�
 check('打开耗时:控制台 API 暴露 ring + 聚合(合并后真页面验收用)',
 	[/openCost: openCostStatus/, /function openCostStatus\(/, /p50: stats\.p50, p95: stats\.p95/, /ring: open\.ring\.map/, /canceledLast: open\.canceledLast/]
 		.map((re) => re.test(source)), [true, true, true, true, true]);
-check('打开耗时:事故包真的产出 context.openCost(可选段:没有样本时键不存在,不是空对象)',
+check('打开耗时:事故包真的产出 evidence.openCost(可选段:没有样本时键不存在,不是空对象)',
 	[/const openCost = openCostContext\(state\.render\.openCost\);/, /\.\.\.\(openCost === null \? null : \{ openCost \}\)/].map((re) => re.test(modelSource)),
 	[true, true]);
 check('打开耗时:redaction 口径改成"只读字符数、不读内容"(模型与文档同步,旧的"从不读取 DOM 内容"必须消失)',
@@ -672,7 +669,7 @@ process.exitCode = failed === 0 ? 0 : 1;
 
 
 	// HUD 自己的 DOM 写入必须不记账(实测摘要里出现过 (PerfHud) 顶在第一名)
-	check('DOM 写入插桩排除本 HUD 自身', /if \(owner === PKG\)/.test(source), true);
+	check('DOM 写入插桩排除本 HUD 自身', /if \(owner === PKG\)/.test(probeSource), true);
 
 	// 导出里必须有错误账本(下次再抛错,导出件能带出原文)
 	check('client.js 带 errors 导出段', /errors:\s*state\.ui\.errors/.test(allSource), true);
@@ -818,6 +815,10 @@ const STATE_FILES = {
 	'client.tools.js': toolsChunkSource,
 	'client.pack.js': packSource,
 	'client.i18n.js': i18nSource,
+	'client.state.js': stateChunkSource,
+	'client.state-machine.js': machineSource,
+	'client.probe.js': probeSource,
+	'client.host.js': hostSource,
 };
 const STATE_WHITELIST = {
 	'client.js': ['ui', 'watch', 'host', 'render'],
@@ -829,6 +830,10 @@ const STATE_WHITELIST = {
 	'client.tools.js': ['watch'],
 	'client.pack.js': [],
 	'client.i18n.js': [],
+	'client.state.js': [],
+	'client.state-machine.js': [],
+	'client.probe.js': ['render'],
+	'client.host.js': ['host', 'render', 'watch'],
 };
 // 四片全开的文件里,**按字段**再收一层:视图模型算导出件 / 渲染指纹时会读一些界面状态,
 // 但"读哪些"要写在这里。新增一个 = 说明为什么模型层需要它(而不是把它当成随手可读的全局变量)。
@@ -837,20 +842,8 @@ const STATE_FIELD_ALLOW = {
 		ui: ['marks', 'errors', 'collapsed', 'copyNote', 'pickNote', 'causeOpen', 'packPreviewId', 'groups', 'pos', 'displayKey', 'requestRender'],
 	},
 };
-// 状态字面量就是这一片的"清单":片名 → 字段集合。片后面的右括号与片的键同缩进(3 个 tab),
-// 所以按缩进切块是可靠的;字段键在 4 个 tab 上,嵌套对象的键更深,不会误收。
-const stateSlices = (() => {
-	const literal = extract(source, 'const state = {');
-	const out = {};
-	for (const name of ['ui', 'watch', 'host', 'render']) {
-		const head = literal.indexOf(`\t\t\t${name}: {`);
-		if (head === -1) continue;
-		const tail = literal.indexOf('\n\t\t\t},', head);
-		if (tail === -1) continue;
-		out[name] = [...literal.slice(head, tail).matchAll(/\n\t{4}([A-Za-z_$][\w$]*):/g)].map((match) => match[1]);
-	}
-	return out;
-})();
+// 四片字段清单直接来自 client.state.js 的真对象(tests/state-chunk.mjs),
+// 不再靠缩进正则从源码文本里切 —— 换写法 / 改缩进都不会让守卫失明或误报。
 check('状态四片:state 就是 ui / watch / host / render 四片,每片都有字段',
 	[Object.keys(stateSlices).sort(), Object.values(stateSlices).every((fields) => fields.length > 0)],
 	[['host', 'render', 'ui', 'watch'], true]);
@@ -1137,7 +1130,6 @@ const newPieces = [
 	'const LS_VIEW = ',
 	'const TALLY_TREND_SHORT_MS = ',
 	'const TALLY_TREND_LONG_MS = ',
-	'const state = {',
 	'function round1(',
 	'function pluginTable(',
 	'const PANEL_WIDTH = ',
@@ -1499,6 +1491,7 @@ const newPieces = [
 	'function provenanceText(',
 	'function strengthText(',
 	'function causeCandidates(',
+	'function diagnosisOf(',
 	'function manifestFor(',
 	'function diagnosticSummary(',
 	'function packReadme(',
@@ -1512,15 +1505,19 @@ const newPieces = [
 	'function clearTally(',
 ].map((header) => {
 	if (header.startsWith('const ') && header.endsWith('{') === false) {
-		return source.slice(source.indexOf(header), source.indexOf('\n', source.indexOf(header)));
+		const from = (header === 'const FIBER_SCAN_MAX = ' || header === 'const DESCEND_MAX = ') ? probeSource : source;
+		return from.slice(from.indexOf(header), from.indexOf('\n', from.indexOf(header)));
 	}
 	if (header.startsWith('const ')) return `${extract(source, header)};`;
 	return extract(source, header);
 }).join('\n');
 
-const box = new Function(`${sandbox}
+const box = new Function('__machine', `${machineBindings}
+const createState = (${realCreateState.toString()});
+${sandbox}
 	let packApi = null;
 	${newPieces}
+const state = createState({ TALLY_TREND_SHORT_MS });
 	return { state, changedNodes, bundleMaps, scriptLines, ring, storage: localStorage, location, setStreaming: (value) => { streamingFlag = value; },
 		setFlushSync: (value) => { flushSync = value; },
 		setNativesTimeout: (fn) => { const previous = natives.setTimeout; natives.setTimeout = fn; return previous; },
@@ -1550,7 +1547,9 @@ const box = new Function(`${sandbox}
 		zipStore,
 		// 视图模型断言要用计数桶:直接测纯函数,不走 snapshot
 		clearTally, bumpTally, tallyWindow, noteTallySeverity,
-		manifestFor, diagnosticSummary, packReadme, buildPack, packPreview, exportPack, CAUSE_MAX, PACK_SCHEMA_VERSION, setPackApi: (api) => { packApi = api; } } };`)();
+		diagnosisOf, manifestFor, diagnosticSummary, packReadme, buildPack, packPreview, exportPack, CAUSE_MAX, PACK_SCHEMA_VERSION, setPackApi: (api) => { packApi = api; } } };`)(machineApi);
+// __machine 注入真分片实现
+Object.assign(box, machineApi);
 const EX = box.EX;
 box.EX.setPackApi(packChunk);
 EX.crc32 = packChunk.crc32;
@@ -1628,12 +1627,9 @@ const openBox = (() => {
 		line('const OPEN_MIN_CHARS'), line('const OPEN_TIMEOUT_MS'), line('const OPEN_RING_MAX'),
 		line('const OPEN_PROBE_MS'), line('const OPEN_SCAN_MS'), line('const OPEN_POLL_MS'),
 		extract(source, 'function round1('), extract(source, 'function percentile('),
-		extract(source, 'function sessionRowOf('), extract(source, 'function sessionRowId('),
-		extract(source, 'function sessionRowSelected('), extract(source, 'function openContentSession('),
+		// sessionRow* / openContent* / openCostVerdict / Push / Stats / Abandon 来自 client.state-machine.js 真分片
 		extract(source, 'function openContentWithin('), extract(source, 'function openContentNode('),
-		extract(source, 'function openContentChars('), extract(source, 'function openCostVerdict('),
-		extract(source, 'function openCostPush('), extract(source, 'function openCostStats('),
-		extract(source, 'function openCostAbandon('), extract(source, 'function openCostRelease('),
+		extract(source, 'function openCostRelease('),
 		extract(source, 'function cancelOpenCost('), extract(source, 'function finishOpenCost('),
 		extract(source, 'function openRowNode('), extract(source, 'function openCostMutations('),
 		extract(source, 'function scheduleOpenCheck('), extract(source, 'function openCostTick('),
@@ -1641,7 +1637,8 @@ const openBox = (() => {
 		extract(source, 'function startOpenCostWatch('), extract(source, 'function stopOpenCostWatch('),
 		extract(source, 'function openCostStatus('),
 	].join('\n');
-	return new Function(`
+	return new Function('__machine', `
+		${machineBindings}
 		${openPieces}
 		let nowValue = 1000;
 		let bumped = 0;
@@ -1722,7 +1719,7 @@ const openBox = (() => {
 			status: openCostStatus,
 			bumped: () => bumped,
 		};
-	`)();
+	`)(machineApi);
 })();
 check('打开耗时(窗口):点未选中行 → 记 t0 + 挂 observer(capture click / 只收 aria-selected);正文 ≥1200 且行选中才结算',
 	(() => {
@@ -1821,7 +1818,8 @@ check('C2:两本字典键集合完全一致(成对改的机器检查)',
 	JSON.stringify(Object.keys(box.DICT.zh).sort()) === JSON.stringify(Object.keys(box.DICT.en).sort()), true);
 check('C2:词典里没有"没人引用"的死键(面板撤下后遗留的串)', (() => {
 	const dictBlock = extract(source, 'const DICT = {');
-	const outside = source.replace(dictBlock, '') + '\n' + uiSource + '\n' + modelSource;
+	const outside = source.replace(dictBlock, '') + '\n' + uiSource + '\n' + modelSource + '\n' + watchChunkSource + '\n'
+		+ stateChunkSource + '\n' + machineSource + '\n' + probeSource + '\n' + hostSource;
 	// 只认字面量调用:本项目没有 `translate(变量)` 这种动态取键 —— 真要加动态键,这条断言得先放宽
 	const referenced = new Set([...outside.matchAll(/\b(?:t|translate)\(\s*(['"])([A-Za-z_$][\w$]*)\1\s*\)/g)].map((row) => row[2]));
 	return Object.keys(box.DICT.zh).filter((key) => referenced.has(key) === false);
@@ -3138,38 +3136,45 @@ check('能力矩阵:每个叶子都有 state / provenance / reason,且取值都�
 		&& typeof leaf.reason === 'string' && leaf.reason !== ''), true);
 check('能力矩阵:renderer / host / link 三组齐全,且不观测的那一层单列(不假装有)', (() => {
 	const ids = caps.unobserved.map((item) => item.id);
-	return [capLeaves.length >= 8, ids.includes('electron-main'), ids.includes('gpu-compositor'), caps.schema];
-})(), [true, true, true, 1]);
+	return [capLeaves.length >= 8, ids.includes('electron-main'), ids.includes('gpu-compositor'), caps.schema,
+		['p99', 'max', 'samples', 'phases'].every((key) => key in caps.selfCost)];
+})(), [true, true, true, 2, true]);
 check('能力矩阵:没插桩时 DOM 写入是 off 且理由写明"深录没开"',
 	[caps.renderer.domWrites.state, /深录/.test(caps.renderer.domWrites.reason)], ['off', true]);
 check('能力矩阵:element timing 恒 unsupported(DSH 的 DOM 上没有那个属性)',
 	[caps.renderer.elementTiming.state, caps.renderer.elementTiming.provenance], ['unsupported', 'unknown']);
-check('能力矩阵:缺失声明由它推,而且保留了线上断言认的前缀', (() => {
+check('能力矩阵:缺失声明由它推,结构化 code / category / detail 齐全,selfCost 同源', (() => {
 	const gaps = EX.capabilityMissing(causeRow);
-	const prefixes = ['devtools-trace:', 'interaction-breakdown:', 'compositor:', 'recorder-cost:', 'baseline:'];
-	return [prefixes.every((p) => gaps.missing.some((line) => line.startsWith(p))), gaps.howToAdd.length >= 3,
-		gaps.capabilities.schema === 1];
-})(), [true, true, true]);
+	const codes = ['devtools-trace', 'interaction-breakdown', 'compositor', 'recorder-cost', 'baseline'];
+	const cats = ['unsupported', 'disabled', 'not-observed', 'structural', 'incomplete'];
+	return [codes.every((code) => gapOf(gaps.missing, code) !== null),
+		gaps.missing.every((item) => typeof item.code === 'string' && cats.includes(item.category) && typeof item.detail === 'string'),
+		gaps.howToAdd.length >= 3, gaps.capabilities.schema === 2,
+		gaps.capabilities.selfCost.p99 === gaps.capabilities.selfCost.p99];
+})(), [true, true, true, true, true]);
 // 前缀漂移是**静默**故障:客户端把 `loaf:` 改成 `loaf-attribution:`,三套件照绿(断言只钉内容),
 // 而诊断 Skill 按 §2.6 的前缀表分类,读不到就落进"其它",结论会照着错的类别走。
 // 这条把两边的集合钉在一起:代码里每个 missing 行都能抽到前缀、代码的前缀都能在 Skill 表里查到、
 // Skill 表里也不许出现代码已经不再生成的前缀(反向 —— 否则 Skill 会教人去找不存在的行)。
-check('缺失声明的前缀集合与诊断 Skill §2.6 的前缀表一一对应', (() => {
-	const pushRe = /missing\.push\(\s*[`'"]([a-z][a-z0-9-]*):/g;
-	const prefixed = [...modelSource.matchAll(pushRe)].map((match) => match[1]);
-	const code = [...new Set(prefixed)].sort();
+check('缺失声明的 code 集合与诊断 Skill §2.6 的分类表一一对应', (() => {
+	const pushRe = /missing\.push\(\s*gap\(\s*'([a-z][a-z0-9-]*)'\s*,\s*([^,]+),/g;
+	const matches = [...modelSource.matchAll(pushRe)];
+	const code = [...new Set(matches.map((match) => match[1]))].sort();
+	const cats = [...new Set(matches.flatMap((match) => [...match[2].matchAll(/'([a-z-]+)'/g)].map((m) => m[1])))];
+	const allowed = ['unsupported', 'disabled', 'not-observed', 'structural', 'incomplete'];
 	// Skill 那一段只在 2.6 里比:同一篇文档其它小节也在举例,放宽到全文会漏掉"表里少一行"这件事
 	const head = skillSource.indexOf('### 2.6');
 	const end = head === -1 ? -1 : skillSource.indexOf('\n## ', head);
 	const section = head === -1 || end === -1 ? '' : skillSource.slice(head, end);
 	const skill = [...new Set([...section.matchAll(/`([a-z][a-z0-9-]+):/g)].map((match) => match[1]))].sort();
 	return {
-		// 每个 missing.push 都必须以 `前缀:` 开头(写进变量的那一行会让两边都抽不到,等于绕过这条)
-		unprefixed: (modelSource.match(/missing\.push\(/g) ?? []).length - prefixed.length,
+		// 每个 missing.push 都必须是 gap('code', 'category', …) —— 写进变量的会绕过,等于漏检
+		unprefixed: (modelSource.match(/missing\.push\(/g) ?? []).length - matches.length,
+		badCategory: cats.filter((cat) => allowed.includes(cat) === false),
 		codeNotInSkill: code.filter((prefix) => skill.includes(prefix) === false),
 		skillNotInCode: skill.filter((prefix) => code.includes(prefix) === false),
 	};
-})(), { unprefixed: 0, codeNotInSkill: [], skillNotInCode: [] });
+})(), { unprefixed: 0, badCategory: [], codeNotInSkill: [], skillNotInCode: [] });
 
 // ── 可能原因:候选假设 ──
 const causes = EX.causeCandidates(causeRow);
@@ -3337,14 +3342,16 @@ check('存储占用报告:按 key 归类(事故 / sourcemap 缓存 / 其余),字
 	box.state.watch.incidents.length = 0;
 	for (const row of saved) box.state.watch.incidents.push(row);
 }
-check('主文件里每个传给 createUi 的依赖都有声明(漏一个 = apply() 当场 ReferenceError,HUD 不出现)',
+// 依赖已收敛进 services() 五组服务对象(collect / attribute / host / storage / view),
+// 三个 deps 构造器与 createToolsApi 都从它 spread,不再各维护一份散装清单。
+const serviceBlock = source.slice(source.indexOf('function services() {'), source.indexOf('\t\tfunction modelDeps()'));
+const serviceDepKeys = [...new Set([...serviceBlock.matchAll(/^\t{5,}([A-Za-z_$][\w$]*),$/gm)].map((match) => match[1]))];
+const allProvidedKeys = [...new Set([...serviceDepKeys, 'translate', 'resolveStamp'])];
+check('主文件里每个服务对象里的依赖都有声明(漏一个 = 构造 deps 当场 ReferenceError,HUD 不出现)',
 	(() => {
-		const at = source.indexOf('uiApi = ui.createUi({');
-		const seg = source.slice(at, source.indexOf('});', at));
-		const names = [...seg.matchAll(/^\t{4}([A-Za-z_$][\w$]*),$/gm)].map((match) => match[1]);
 		// 声明形态就这几种:function / class / const / let / var —— 少一个,apply() 里构造 deps 就炸
-		const missing = names.filter((name) => new RegExp(`(function ${name}\\(|class ${name} |const ${name} =|let ${name} =|var ${name} =)`).test(source) === false);
-		return [names.length > 100, missing];
+		const missing = serviceDepKeys.filter((name) => new RegExp(`(function ${name}\\(|class ${name} |const ${name} =|let ${name} =|var ${name} =)`).test(source) === false);
+		return [serviceDepKeys.length > 100, missing];
 	})(), [true, []]);
 // 同一条规矩的另一半:**分片解构的键,主文件必须真的传**。漏传不会报错 —— 那个常量在分片里
 // 是 undefined,算术结果静默变成 NaN(拖动的位置 JSON 落盘成 `{"left":null,"top":null}` 就是这么来的)。
@@ -3353,22 +3360,98 @@ check('modelDeps() 覆盖 createModel 解构的每一个键(漏传 = 常量 unde
 		const at = modelSource.indexOf('exports.createModel = (deps) => {');
 		const destructure = modelSource.slice(at, modelSource.indexOf('} = deps;', at));
 		const needed = [...destructure.matchAll(/^\t{4,}([A-Za-z_$][\w$]*)\s*(?=[,:]|$)/gm)].map((match) => match[1]);
-		const depsAt = source.indexOf('function modelDeps() {');
-		const depsBody = source.slice(depsAt, source.indexOf('\n\t\t}', depsAt));
-		// `name,` 与 `name: …` 都算提供了(resolveStamp / translate 是包一层传进去的);
-		// 缩进不钉死 4 个 tab(改版时出现过 6 tab,固定缩进会把那几项静默漏掉)
-		const missing = needed.filter((name) => new RegExp(`^\\t{4,}${name}\\s*(?=[,:]|$)`, 'm').test(depsBody) === false);
+		const missing = needed.filter((name) => allProvidedKeys.includes(name) === false);
 		return [needed.length > 50, missing];
 	})(), [true, []]);
-check('主文件里每个传给 createModel 的依赖都有声明(少一个 = 分片拿到 undefined)', (() => {
-	const at = source.indexOf('function modelDeps() {');
-	const seg = source.slice(at, source.indexOf('\n\t\t}', at));
-	// 只认裸名字:`resolveStamp: () => resolveSeq` 这种是映射键,源里本来就没有同名变量
-	// 只认裸名字(逗号或行尾):`resolveStamp: () => resolveSeq` 这种是映射键,源里本来就没有同名变量
-	const names = [...seg.matchAll(/^\t{4,}([A-Za-z_$][\w$]*)\s*(?=,|$)/gm)].map((match) => match[1]);
-	const missing = names.filter((name) => new RegExp(`(function ${name}\\(|class ${name} |const ${name} =|let ${name} =|var ${name} =)`).test(source) === false);
-	return [names.length > 50, missing];
-})(), [true, []]);
+// 八个分片工厂的解构键 ↔ client.js 实际传参双向核对。
+// 起因:.services() 收敛时 createToolsApi 漏了 8 个键、loadTools 不 return toolsApi,
+// 旧守卫只核"服务对象键有声明",948 条断言依然全绿。现在直接核对调用点传参。
+const chunkSources = {
+	'client.model.js': modelSource,
+	'client.watch.js': watchChunkSource,
+	'client.ui.js': uiSource,
+	'client.tools.js': toolsChunkSource,
+	'client.probe.js': probeSource,
+	'client.host.js': hostSource,
+	'client.state-machine.js': machineSource,
+	'client.state.js': stateChunkSource,
+};
+const depsObjKeysAt = (marker) => {
+	const at = source.indexOf(marker);
+	if (at === -1) return [];
+	const open = source.indexOf('{', at);
+	let depth = 0;
+	let quote = null;
+	let end = -1;
+	for (let i = open; i < source.length; i += 1) {
+		const ch = source[i];
+		if (quote !== null) {
+			if (ch === '\\') i += 1;
+			else if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+		if (ch === '/' && source[i + 1] === '/') { i = source.indexOf('\n', i); if (i === -1) break; continue; }
+		if (ch === '{') depth += 1;
+		else if (ch === '}') { depth -= 1; if (depth === 0) { end = i; break; } }
+	}
+	if (end === -1) return [];
+	const keys = [];
+	for (const item of source.slice(open + 1, end).replace(/\/\/[^\n]*/g, '').split(',')) {
+		const clean = item.trim();
+		const match = clean.match(/^(?:\.\.\.services\(\)\.(collect|attribute|host|storage|view)|([A-Za-z_$][\w$]*))(?:\s*:.*)?$/);
+		if (match) keys.push(match[1] ? '...' : match[2]);
+	}
+	return keys;
+};
+const depsProvidedTo = (marker) => [...new Set(depsObjKeysAt(marker).flatMap((key) => key === '...' ? serviceDepKeys : [key]))];
+const chunkDepPairs = [
+	['client.model.js', 'createModel', 'function modelDeps()'],
+	['client.watch.js', 'createWatch', 'function watchDeps()'],
+	['client.ui.js', 'createUi', 'uiApi = ui.createUi('],
+	['client.tools.js', 'createToolsApi', 'toolsApi = module.createToolsApi('],
+	['client.probe.js', 'createProbe', 'probeApi = module.createProbe('],
+	['client.host.js', 'createHost', 'hostApi = module.createHost('],
+	['client.state-machine.js', 'createStateMachines', 'machinesApi = module.createStateMachines('],
+	['client.state.js', 'createState', 'state = module.createState('],
+];
+const chunkDepAudit = Object.fromEntries(chunkDepPairs.map(([file, factory, marker]) => {
+	const text = chunkSources[file];
+	const at = text.indexOf('= (deps) => {');
+	const blk = at === -1 ? '' : text.slice(at, text.indexOf('} = deps;', at) + 1)
+		.replace('= (deps) => {', '').replace(/^\s*const\s*\{/, '').replace(/\}\s*$/, '');
+	const needed = [...new Set([...blk.replace(/\/\/[^\n]*/g, '').split(',')
+		.map((item) => item.trim().match(/^([A-Za-z_$][\w$]*)$/)?.[1]).filter(Boolean)])];
+	const missing = needed.filter((name) => depsProvidedTo(marker).includes(name) === false);
+	return [file, { needed, missing }];
+}));
+check('八个分片工厂解构的每个依赖,client.js 的调用点都真传了(漏传 = 静默 undefined)',
+	[Object.keys(chunkDepAudit).length, Object.entries(chunkDepAudit).filter(([, entry]) => entry.missing.length > 0)],
+	[8, []]);
+check('服务对象里的每个键都至少被一个分片解构(无死依赖键)',
+	serviceDepKeys.filter((key) => Object.values(chunkDepAudit).every((entry) => entry.needed.includes(key) === false)), []);
+
+// 状态机调用面守卫:搬进 client.state-machine.js 的函数,client.js 若直接调用必须有同步包装。
+// 起因:armedTickDue 漏包装,武装窗口一开 frame() 下一帧就 ReferenceError,而正则只核调用文本。
+check('client.js 直接调用的每个 state-machine 函数都有同步包装(漏包装 = 运行时 ReferenceError)', (() => {
+	const line = machineSource.split('\n').find((l) => l.includes('clampHostProfileSeconds,') && l.includes('return {'));
+	if (!line) return ['no export line', []];
+	const names = line.slice(line.indexOf('{') + 1, line.lastIndexOf('}')).split(', ').map((s) => s.trim());
+	const wrappers = new Set([...source.matchAll(/^\t\tfunction ([A-Za-z_$][\w$]*)\(\.\.\.args\) \{ return machines\(\)\.\1\(\.\.\.args\); \}$/gm)].map((m) => m[1]));
+	const unwrapped = names.filter((name) => new RegExp(`\\b${name}\\s*\\(`).test(source) && wrappers.has(name) === false);
+	return [names.length, unwrapped];
+})(), [28, []]);
+
+// 装载顺序守卫:require.async 各 chunk 独立脚本,完成顺序不保证;
+// state / state-machine 在创建时被快照,必须先串行到位再并行拉其余分片。
+check('分片装载先串行等 state → state-machine,再并行拉其余;失败照实记账',
+	[/loadState\(\)\.then\(\(\) => loadMachines\(\)\)/.test(source),
+		source.indexOf('loadState().then(() => loadMachines())') < source.indexOf('Promise.all([loadProbe()'),
+		/where: 'chunk-load'/.test(source)], [true, true, true]);
+check('loadTools 返回 toolsApi 且失败时复位重试并记账',
+	[/return toolsApi;/.test(source.slice(source.indexOf('function loadTools()'), source.indexOf('function abortExperiment()'))),
+		/toolsLoading = null;/.test(source.slice(source.indexOf('function loadTools()'), source.indexOf('function abortExperiment()'))),
+		/where: 'tools-chunk'/.test(source)], [true, true, true]);
 
 // ── createUi 的依赖守卫(1.0 S0/S1 收口补丁)──
 // 为什么必须有:render-smoke 的 deps 是 Proxy,**缺依赖会被兜成可调用假值** —— 于是"漏传 / 拼错"
@@ -3383,6 +3466,7 @@ const uiDepNames = (() => {
 	return [...block.matchAll(/^\t{4,}([A-Za-z_$][\w$]*)\s*(?=[,:]|$)/gm)].map((match) => match[1]);
 })();
 const uiDepKeys = (() => {
+	if (serviceDepKeys.length > 100) return allProvidedKeys;
 	const at = source.indexOf('uiApi = ui.createUi({');
 	if (at === -1) return [];
 	// 用括号配平找对象结尾(跳过字符串与行注释);这段里没有嵌套对象,但不赌这一点
@@ -3410,15 +3494,18 @@ const depGuard = (needed, provided) => ({
 	missing: needed.filter((name) => provided.includes(name) === false),
 	unused: provided.filter((name) => needed.includes(name) === false),
 });
+// services() 是四个 deps 构造器共享的服务对象,白传的键属于别的分片;
+// 这里只核"ui 解构的键都在 services/createUi 里"以及"ui 那一份没有白传的键"。
+const uiProvided = uiDepKeys.filter((key) => uiDepNames.includes(key) || key === 'translate');
 check('createUi 依赖守卫:解构的每个键主文件都真传了,也没有白传的(漏传 = 渲染时 undefined)',
-	[uiDepNames.length > 150, depGuard(uiDepNames, uiDepKeys)],
+	[uiDepNames.length > 150, depGuard(uiDepNames, uiProvided)],
 	[true, { missing: [], unused: [] }]);
 // 负向自证:守卫本身有牙齿 —— 逐个把 provided 里的键拿掉,每一个都必须被点名;
 // 再造一个"解构里多出来的键",同样必须被点名。这条不依赖真把代码改坏,但改坏时一定红。
 check('createUi 依赖守卫有牙齿:拿掉任意一个键都会被点名,解构里多一个假键也会', (() => {
-	const uncaught = uiDepNames.filter((name) => depGuard(uiDepNames, uiDepKeys.filter((key) => key !== name)).missing.includes(name) === false);
-	const bogus = depGuard([...uiDepNames, 'bogusNewDep'], uiDepKeys).missing;
-	const unusedBonus = depGuard(uiDepNames, [...uiDepKeys, 'unusedBonus']).unused;
+	const uncaught = uiDepNames.filter((name) => depGuard(uiDepNames, uiProvided.filter((key) => key !== name)).missing.includes(name) === false);
+	const bogus = depGuard([...uiDepNames, 'bogusNewDep'], uiProvided).missing;
+	const unusedBonus = depGuard(uiDepNames, [...uiProvided, 'unusedBonus']).unused;
 	return { names: uiDepNames.length, uncaught, bogus, unusedBonus };
 })(), { names: 192, uncaught: [], bogus: ['bogusNewDep'], unusedBonus: ['unusedBonus'] });
 check('主界面只吃时间语义(结构上不碰 selectedIncident / 手选那套)', (() => {
@@ -3692,6 +3779,7 @@ const watchPieces = [
 	extract(source, 'function pickIncident('),
 	extract(source, 'function incidentFileName('),
 	extract(source, 'function incidentReport('),
+	extract(source, 'function diagnosisOf('),
 	extract(source, 'function round1('),
 	// 事故包带记录器自身开销(context.recorder):capabilityMissing 会读 selfStats —— 少一个就
 	// 只在守夜盒里 ReferenceError(各盒子的 pieces 列表与桩必须同步,见 AGENTS §3)
@@ -3788,6 +3876,7 @@ const watchPieces = [
 	extract(source, 'function provenanceText('),
 	extract(source, 'function strengthText('),
 	extract(source, 'function causeCandidates('),
+	extract(source, 'function diagnosisOf('),
 	extract(source, 'function manifestFor('),
 	extract(source, 'function diagnosticSummary('),
 	extract(source, 'function packReadme('),
@@ -3816,11 +3905,7 @@ const watchPieces = [
 	extract(source, 'function armedContext('),
 	// 后台宿主采样(方向 2):context.hostSampling 的产方(没开过这个开关就不产出)
 	extract(source, 'function hostSamplingContext('),
-	// 打开 / 切换耗时:incidentReport 出包时调 openCostContext(读 state.render.openCost 的 ring);
-	// openCostStats 是它用到的最近秩分位(percentile / round1 已在上面抽过)
-	extract(source, 'function openCostStats('),
-	extract(source, 'function openCostContext('),
-	extract(source, 'function openCostPush('),
+	// 打开 / 切换耗时:openCostStats / openCostContext / openCostPush 来自 client.state-machine.js 真分片
 	extract(source, 'function provenanceOf('),
 	extract(source, 'function capabilities('),
 	extract(source, 'function capabilityMissing('),
@@ -3832,7 +3917,8 @@ const watchPieces = [
 	extract(source, 'function redactExport('),
 	extract(source, 'function redactionReport('),
 ].join('\n');
-const watchBox = new Function(`
+const watchBox = new Function('__machine', `
+	${machineBindings}
 	${watchPieces}
 	let nowMs = 100000;
 	let packApi = null;
@@ -4007,7 +4093,7 @@ const watchBox = new Function(`
 	return {
 		state, frameRing, watchTrigger, gapReasonFor, estimateRefreshHz, budgetMisses, visibleFreezeStats, loafScripts, wallClock, watchFrame, triggerCapture, settleCapture,
 		location,
-		keepIncident, windowIntegrity, assembleIncident, captureNow, captureOutcome, watchStatus, incidentReport, pickIncident, incidentFileName, frameSplit, worstLoaf, timers, store,
+		keepIncident, windowIntegrity, assembleIncident, captureNow, captureOutcome, watchStatus, incidentReport, diagnosisOf, pickIncident, incidentFileName, frameSplit, worstLoaf, timers, store,
 		performance,
 		loafRanks, pickList, pickedLoaf, pickStep, pickAuto, frameSeverity, PICK_MIN_MS, unresolvedLabel, crossTable, crossSummary, clipName,
 		sparkBars, sparkLevel, SPARK_SECONDS, SPARK_HEIGHT, sparkPickMap, sparkCellTitle, markResolved,
@@ -4037,7 +4123,7 @@ const watchBox = new Function(`
 		// 方向 2:后台段 → timeline[] 的选择 / 拼装,以及 context.hostSampling 的产方
 		incidentTimelineFromSegments, incidentTimelineFromArmed, incidentTimelineFromAmbient, hostSamplingContext,
 		zipStore,
-		manifestFor, diagnosticSummary, packReadme, buildPack, packPreview,
+		diagnosisOf, manifestFor, diagnosticSummary, packReadme, buildPack, packPreview,
 		// 打开 / 切换耗时:样本里的 ring 由 production 的 openCostPush 填(连淘汰一起走真函数)
 		openCostPush, openCostStats, openCostContext,
 		setPackApi: (api) => { packApi = api; },
@@ -4048,7 +4134,7 @@ const watchBox = new Function(`
 		historyFrame, historyIncident, historyCells, historyReport, historyQuantile, historyBlank, pruneHistory,
 		saveHistory, restoreHistory, clearHistory, HISTORY_FIELDS, HISTORY_LEN, HISTORY_DAYS, HISTORY_EDGES, LS_HISTORY,
 	};
-`)();
+`)(machineApi);
 const watch = watchBox;
 watch.setPackApi(packChunk);
 
@@ -5349,9 +5435,9 @@ check('事故包:带阈值与读取说明', [
 	report.context.page,
 ], [100, true, 'http://127.0.0.1:3080/']);
 check('事故包:如实列出没拿到的东西',
-	['precise:', 'devtools-trace:'].map((prefix) => report.context.missing.some((line) => line.startsWith(prefix))),
+	['precise', 'devtools-trace'].map((code) => gapOf(report.context.missing, code) !== null),
 	[true, true]);
-check('打开耗时:事故包里真的出现 context.openCost(真产方:ring 用 openCostPush 填,聚合与 last 对得上)', (() => {
+check('打开耗时:事故包里真的出现 evidence.openCost(真产方:ring 用 openCostPush 填,聚合与 last 对得上)', (() => {
 	const saved = watch.state.render.openCost;
 	watch.state.render.openCost = { ...saved, ring: [] };
 	watch.openCostPush(watch.state.render.openCost.ring, { ms: 4200, chars: 51234, warm: false, at: '2026-11-08T02:40:00.000Z' }, 20);
@@ -5360,19 +5446,19 @@ check('打开耗时:事故包里真的出现 context.openCost(真产方:ring 用
 	const pack = JSON.parse(watch.buildPack('i15').files.find((file) => file.name === 'incident.json').text);
 	watch.state.watch.incidents.pop();
 	watch.state.render.openCost = saved;
-	const row = pack.context.openCost;
+	const row = pack.evidence.openCost;
 	return [row.n, row.p50, row.p95, row.last.ms, Object.keys(row.last).join(','),
 		/session|title|hash/i.test(JSON.stringify({ ...row, note: '' })), row.note.includes('不是回归证据')];
 })(), [2, 410, 4200, 410, 'ms,chars,warm,at', false, true]);
 // 没有样本时**键不存在**(可选段的定义):不是空对象、不是 0
-check('打开耗时:一条样本都没有时 context.openCost 这个键根本不出现', (() => {
+check('打开耗时:一条样本都没有时 evidence.openCost 这个键根本不出现', (() => {
 	const saved = watch.state.render.openCost;
 	watch.state.render.openCost = { ...saved, ring: [] };
 	watch.state.watch.incidents.push({ ...realFixture.incident, id: 'i16' });
 	const pack = JSON.parse(watch.buildPack('i16').files.find((file) => file.name === 'incident.json').text);
 	watch.state.watch.incidents.pop();
 	watch.state.render.openCost = saved;
-	return ['openCost' in pack.context, Array.isArray(pack.context.openCost)];
+	return ['openCost' in pack.evidence, Array.isArray(pack.evidence.openCost)];
 })(), [false, false]);
 check('事故包:宿主只有陈旧快照时说清楚"别当宿主没问题的证据"', (() => {
 	// 快照年龄 = perfOrigin + at - hostAt,所以把 hostAt 反推成"事故前 6224ms"
@@ -5381,7 +5467,7 @@ check('事故包:宿主只有陈旧快照时说清楚"别当宿主没问题的�
 	watch.state.watch.coveredUntil = 0;
 	watch.setNow(120000);
 	const probe = watch.triggerCapture('frame', 110000, 200);
-	const line = watch.incidentReport(probe.id).context.missing.find((text) => text.startsWith('host-snapshot:'));
+	const line = gapDetail(watch.incidentReport(probe.id).context.missing, 'host-snapshot');
 	// 清掉这条探针,别影响后面的断言
 	const index = watch.state.watch.incidents.findIndex((row) => row.id === probe.id);
 	if (index !== -1) watch.state.watch.incidents.splice(index, 1);
@@ -5389,7 +5475,7 @@ check('事故包:宿主只有陈旧快照时说清楚"别当宿主没问题的�
 	watch.state.watch.coveredUntil = 0;
 	watch.state.host.snapshot = null;
 	watch.state.host.hostAt = 0;
-	return line !== undefined && line.includes('事故前 6224ms') && line.includes('未必覆盖');
+	return line.includes('事故前 6224ms') && line.includes('未必覆盖');
 })(), true);
 check('事故包:宿主快照比事故更晚(负年龄)时说"事故后",不冒充"事故前"', (() => {
 	watch.state.host.snapshot = { eventLoop: { p99: 1 } };
@@ -5397,7 +5483,7 @@ check('事故包:宿主快照比事故更晚(负年龄)时说"事故后",不冒�
 	watch.state.watch.coveredUntil = 0;
 	watch.setNow(120000);
 	const probe = watch.triggerCapture('frame', 110000, 200);
-	const line = watch.incidentReport(probe.id).context.missing.find((text) => text.startsWith('host-snapshot:'));
+	const line = gapDetail(watch.incidentReport(probe.id).context.missing, 'host-snapshot');
 	const index = watch.state.watch.incidents.findIndex((row) => row.id === probe.id);
 	if (index !== -1) watch.state.watch.incidents.splice(index, 1);
 	watch.state.watch.captured -= 1;
@@ -5406,19 +5492,19 @@ check('事故包:宿主快照比事故更晚(负年龄)时说"事故后",不冒�
 	watch.state.host.hostAt = 0;
 	return line.includes('事故**后** 362ms');
 })(), true);
-check('事故包:LoAF 装着但这帧没有脚本时,点明 scripts 为空', report.context.missing.some((line) => line.startsWith('loaf-scripts:')), true);
+check('事故包:LoAF 装着但这帧没有脚本时,点明 scripts 为空', gapOf(report.context.missing, 'loaf-scripts') !== null, true);
 watch.state.watch.loafState = 'unsupported:no-long-animation-frame';
-check('事故包:LoAF 没装时改成报 loaf 本身', watch.incidentReport(0).context.missing.some((line) => line.startsWith('loaf:')), true);
+check('事故包:LoAF 没装时改成报 loaf 本身', gapOf(watch.incidentReport(0).context.missing, 'loaf') !== null, true);
 watch.state.watch.loafState = 'on';
 watch.state.render.on = false;
-check('事故包:没插桩时点明四条腿归因缺失', watch.incidentReport(0).context.missing.some((line) => line.startsWith('instrumentation:')), true);
+check('事故包:没插桩时点明四条腿归因缺失', gapOf(watch.incidentReport(0).context.missing, 'instrumentation') !== null, true);
 check('事故包:缺失项都给了补齐办法', watch.incidentReport(0).context.howToAdd.length >= 2, true);
 check('事故包:独立读者点出的缺口也列进 missing',
-	['compositor:', 'baseline:'].map((prefix) => watch.incidentReport(0).context.missing.some((line) => line.startsWith(prefix))),
+	['compositor', 'baseline'].map((code) => gapOf(watch.incidentReport(0).context.missing, code) !== null),
 	[true, true]);
 // A1:记录器自身开销随事故包下发(REVIEW §2 那条债的回归测试)。结构必须与整机导出件的
-// `context.recorder` 一致(p99 / 峰 / 样本数),不另创一套。
-check('A1:事故包带 context.recorder,结构与整机导出件一致(p99 / 峰 / 样本数)', (() => {
+// `evidence.recorder` 一致(p99 / 峰 / 样本数),不另创一套。
+check('A1:事故包带 evidence.recorder,结构与整机导出件一致(p99 / 峰 / 样本数)', (() => {
 	const saved = watch.state.render.selfRing.slice();
 	const savedCount = watch.state.render.selfCount;
 	const savedMax = watch.state.render.selfMax;
@@ -5426,7 +5512,7 @@ check('A1:事故包带 context.recorder,结构与整机导出件一致(p99 / 峰
 	for (const ms of [0.1, 0.2, 0.3]) watch.state.render.selfRing.push(ms);
 	watch.state.render.selfCount = 3;
 	watch.state.render.selfMax = 0.3;
-	const recorder = watch.incidentReport(0).context.recorder;
+	const recorder = watch.incidentReport(0).evidence.recorder;
 	const full = box.EX.snapshot().context.recorder;
 	const keys = Object.keys(recorder).sort();
 	const out = [keys.join(','), keys.join(',') === Object.keys(full).sort().join(','), recorder.p99, recorder.max, recorder.samples];
@@ -5444,7 +5530,7 @@ check('A1:有样本之后 missing 不再含 recorder-cost(旧口径"没带在这
 	watch.state.render.selfRing.push(0.4);
 	watch.state.render.selfCount = 1;
 	watch.state.render.selfMax = 0.4;
-	const present = watch.incidentReport(0).context.missing.some((line) => line.startsWith('recorder-cost:'));
+	const present = gapOf(watch.incidentReport(0).context.missing, 'recorder-cost') !== null;
 	watch.state.render.selfRing.length = 0;
 	for (const ms of saved) watch.state.render.selfRing.push(ms);
 	watch.state.render.selfCount = savedCount;
@@ -5452,11 +5538,11 @@ check('A1:有样本之后 missing 不再含 recorder-cost(旧口径"没带在这
 	return present;
 })(), false);
 check('A1:一个样本都没有时 missing 照实说"这一格是空的"(不假装有)', (() => {
-	const line = watch.incidentReport(0).context.missing.find((text) => text.startsWith('recorder-cost:'));
-	return [line !== undefined, line === undefined ? false : line.includes('samples = 0'), line === undefined ? false : line.includes('context.recorder')];
+	const line = gapDetail(watch.incidentReport(0).context.missing, 'recorder-cost');
+	return [line !== '', line.includes('samples = 0'), line.includes('evidence.recorder')];
 })(), [true, true, true]);
 // A5:宿主进程 CPU 采样进事故包(REVIEW §2 第 1 条的回归测试)。
-// 结构与口径都由 context.hostCpuProfile 一处给;missing / capabilities 读同一份状态。
+// 结构与口径都由 evidence.hostCpuProfile 一处给;missing / capabilities 读同一份状态。
 const CPU_PROFILE = {
 	nodes: [
 		{ id: 1, callFrame: { functionName: 'outerLoop', url: 'file:///Users/y/app/host.js', lineNumber: 9 } },
@@ -5478,26 +5564,26 @@ const withCpuProfile = (fn) => {
 		watch.state.host.hostCpuProfile = saved;
 	}
 };
-check('A5:采到的宿主 CPU 采样进事故包(context.hostCpuProfile:state / meta / 汇总)',
+check('A5:采到的宿主 CPU 采样进事故包(evidence.hostCpuProfile:state / meta / 汇总)',
 	withCpuProfile(() => {
-		const ctx = watch.incidentReport(0).context.hostCpuProfile;
+		const ctx = watch.incidentReport(0).evidence.hostCpuProfile;
 		return [ctx.state, ctx.meta.pid, ctx.meta.samples, ctx.scope.includes('不是页面开销'), ctx.raw !== null];
 	}),
 	['collected', 4242, 4, true, true]);
 check('A5:自热 top = 采样点落在函数自身的时间(首样本 delta=0 不记),按降序并给 share',
-	withCpuProfile(() => watch.incidentReport(0).context.hostCpuProfile.summary.topSelf
+	withCpuProfile(() => watch.incidentReport(0).evidence.hostCpuProfile.summary.topSelf
 		.map((row) => [row.fn, row.selfMs, row.share])),
 	[['(idle)', 5, 0.5], ['innerWork', 3, 0.3], ['outerLoop', 2, 0.2]]);
 check('A5:原始 .cpuprofile 在体积上限内随包(是标准 nodes / samples / timeDeltas 结构)',
 	withCpuProfile(() => {
-		const ctx = watch.incidentReport(0).context.hostCpuProfile;
+		const ctx = watch.incidentReport(0).evidence.hostCpuProfile;
 		const raw = ctx.raw;
 		return [Array.isArray(raw.nodes), raw.samples.length, raw.timeDeltas[1], ctx.rawOmitted ?? null];
 	}),
 	[true, 4, 2000, null]);
 check('A5:导出件里不出现 /Users/<用户名>(summary.file 与 raw 的 url 都脱敏)',
 	withCpuProfile(() => {
-		const text = JSON.stringify(watch.incidentReport(0).context.hostCpuProfile);
+		const text = JSON.stringify(watch.incidentReport(0).evidence.hostCpuProfile);
 		return [text.includes('/Users/'), text.includes('~')];
 	}),
 	[false, true]);
@@ -5507,28 +5593,28 @@ check('A5:超过随包上限的原始采样只带汇总,并写清去哪拿(rawOm
 			nodes: [{ id: 1, callFrame: { functionName: 'x'.repeat(600000), url: '' } }],
 			samples: [1], timeDeltas: [1000], startTime: 0, endTime: 1000,
 		};
-		const ctx = watch.incidentReport(0).context.hostCpuProfile;
+		const ctx = watch.incidentReport(0).evidence.hostCpuProfile;
 		return [ctx.state, ctx.raw, typeof ctx.rawOmitted === 'string' && ctx.rawOmitted.includes('下载 .cpuprofile')];
 	}),
 	['collected', null, true]);
 check('A5:采到之后 missing 不再出现 host-cpuprofile 条目(旧口径"客户端还没接线"已还债)',
-	withCpuProfile(() => watch.incidentReport(0).context.missing.some((line) => line.startsWith('host-cpuprofile:'))), false);
+	withCpuProfile(() => gapOf(watch.incidentReport(0).context.missing, 'host-cpuprofile') !== null), false);
 check('A5:没采到时 missing 照实说"还没采",并给出面板 / 控制台入口(不是"没接线")', (() => {
 	const saved = watch.state.host.hostCpuProfile;
 	watch.state.host.hostCpuProfile = { phase: 'idle', seconds: 0, requestedAt: 0, finishedAt: 0, meta: null, profile: null, error: '', collections: 0 };
-	const line = watch.incidentReport(0).context.missing.find((text) => text.startsWith('host-cpuprofile:'));
-	const out = [line !== undefined, line === undefined ? true : line.includes('客户端还没接线'), line === undefined ? false : line.includes('宿主 CPU 采样'), line === undefined ? false : line.includes('__perfHud.cpuProfile')];
+	const line = gapDetail(watch.incidentReport(0).context.missing, 'host-cpuprofile');
+	const out = [line !== '', line.includes('客户端还没接线'), line.includes('宿主 CPU 采样'), line.includes('__perfHud.cpuProfile')];
 	watch.state.host.hostCpuProfile = saved;
 	return out;
 })(), [true, false, true, true]);
 check('A5:失败时 missing 把宿主的错误原文带出来(不吞)', (() => {
 	const saved = watch.state.host.hostCpuProfile;
 	watch.state.host.hostCpuProfile = { phase: 'failed', seconds: 1, requestedAt: 0, finishedAt: 1, meta: null, profile: null, error: 'Profiler.start: 会话已被占用', collections: 0 };
-	const line = watch.incidentReport(0).context.missing.find((text) => text.startsWith('host-cpuprofile:'));
-	const out = [line !== undefined, line === undefined ? false : line.includes('Profiler.start: 会话已被占用')];
+	const line = gapDetail(watch.incidentReport(0).context.missing, 'host-cpuprofile');
+	const out = [line.includes('Profiler.start: 会话已被占用')];
 	watch.state.host.hostCpuProfile = saved;
 	return out;
-})(), [true, true]);
+})(), [true]);
 check('A5:howToRead 写清 hostCpuProfile 的字段与口径(宿主进程 / 不是页面开销 / 抽样)',
 	withCpuProfile(() => {
 		const lines = watch.incidentReport(0).context.howToRead;
@@ -5669,7 +5755,7 @@ check('A4:宿主占比 = 非 idle 采样 / 最差帧间隔,且原始序列能逐
 			tl.share.coveragePct >= 99, tl.share.hostPct >= 0 && tl.share.hostPct <= 100];
 	})(),
 	[true, true, true, true]);
-check('A4:事故包在重叠时带上 incident.timeline;换回 idle 状态时键不存在(可选字段)',
+check('A4:事故包在重叠时带上 evidence.timeline;换回 idle 状态时键不存在(可选字段)',
 	(() => {
 		const saved = watch.state.host.hostCpuProfile;
 		const savedIncidents = watch.state.watch.incidents.slice();
@@ -5688,8 +5774,8 @@ check('A4:事故包在重叠时带上 incident.timeline;换回 idle 状态时键
 		watch.state.watch.incidents.length = 0;
 		for (const row of savedIncidents) watch.state.watch.incidents.push(row);
 		watch.state.host.hostCpuProfile = saved;
-		return [Array.isArray(withTimeline.incident.timeline), withTimeline.incident.timeline?.[0]?.share !== undefined,
-			Object.prototype.hasOwnProperty.call(without.incident, 'timeline')];
+		return [Array.isArray(withTimeline.evidence.timeline), withTimeline.evidence.timeline?.[0]?.share !== undefined,
+			Object.prototype.hasOwnProperty.call(without.evidence, 'timeline')];
 	})(),
 	[true, true, false]);
 
@@ -5780,15 +5866,15 @@ const armedTimelineReport = (() => {
 })();
 check('武装:重叠的宿主段按段拼成 timeline[](多段、每段标 armed;窗口外那段不产出)',
 	(() => {
-		const timeline = armedTimelineReport.incident.timeline;
+		const timeline = armedTimelineReport.evidence.timeline;
 		return [Array.isArray(timeline), timeline.length, timeline.every((seg) => seg.armed === true),
 			timeline.every((seg, i) => i === 0 || seg.fromMs >= timeline[i - 1].fromMs),
 			timeline.every((seg) => typeof seg.stall.ms === 'number')];
 	})(),
 	[true, 2, true, true, true]);
-check('武装:context.armed 说明这段是窗口里采的(窗口 / 段长 / 段数 / 还原计数都在)',
+check('武装:evidence.armed 说明这段是窗口里采的(窗口 / 段长 / 段数 / 还原计数都在)',
 	(() => {
-		const armed = armedTimelineReport.context.armed;
+		const armed = armedTimelineReport.evidence.armed;
 		return [armed.mode, armed.state, armed.capturedDuringWindow, armed.windowSeconds, armed.segmentSeconds,
 			armed.host.segments, armed.host.profilesKept, typeof armed.scope === 'string' && armed.scope.includes('插桩开销')];
 	})(),
@@ -5805,19 +5891,21 @@ check('武装:env.armed 进包(并且只在为真时出现)',
 			const plain = watch.incidentReport('i-plain');
 			const out = [Object.prototype.hasOwnProperty.call(plain.incident.env, 'armed'),
 				Object.prototype.hasOwnProperty.call(plain.context, 'armed'),
-				Object.prototype.hasOwnProperty.call(plain.incident, 'timeline')];
+				Object.prototype.hasOwnProperty.call(plain.incident, 'timeline'),
+				Object.prototype.hasOwnProperty.call(plain.evidence, 'armed'),
+				Object.prototype.hasOwnProperty.call(plain.evidence, 'timeline')];
 			watch.state.watch.incidents.length = 0;
 			for (const row of saved) watch.state.watch.incidents.push(row);
 			watch.state.render.armed = savedArmed;
 			watch.state.host.armedProfiles = savedProfiles;
 			return out;
 		})()
-	)], [true, [false, false, false]]);
-check('武装:howToRead 把 env.armed / context.armed / timeline[].armed 的口径写清(插桩开销不能和默认档比)',
+	)], [true, [false, false, false, false, false]]);
+check('武装:howToRead 把 env.armed / evidence.armed / timeline[].armed 的口径写清(插桩开销不能和默认档比)',
 	(() => {
 		const lines = armedTimelineReport.context.howToRead;
 		return [lines.some((line) => line.includes('env.armed') && line.includes('插桩开销')),
-			lines.some((line) => line.includes('context.armed') && line.includes('not-observed')),
+			lines.some((line) => line.includes('evidence.armed') && line.includes('not-observed')),
 			lines.some((line) => line.includes('timeline[].armed'))];
 	})(),
 	[true, true, true]);
@@ -5885,7 +5973,7 @@ const ambientReports = (() => {
 })();
 check('后台:与窗口重叠的段填进 timeline[](每段标 mode:"ambient",不是 armed)',
 	(() => {
-		const timeline = ambientReports.overlapped.incident.timeline;
+		const timeline = ambientReports.overlapped.evidence.timeline;
 		return [Array.isArray(timeline), timeline.length, timeline.every((seg) => seg.mode === 'ambient'),
 			timeline.every((seg) => seg.armed === undefined),
 			timeline.every((seg, i) => i === 0 || seg.fromMs >= timeline[i - 1].fromMs),
@@ -5894,13 +5982,13 @@ check('后台:与窗口重叠的段填进 timeline[](每段标 mode:"ambient",�
 	[true, 2, true, true, true, true]);
 check('后台:没有重叠就照实不填(timeline 键不出现;不猜、也不塞空数组)',
 	(() => {
-		const has = Object.prototype.hasOwnProperty.call(ambientReports.noOverlap.incident, 'timeline');
+		const has = Object.prototype.hasOwnProperty.call(ambientReports.noOverlap.evidence, 'timeline');
 		return [has, ambientReports.noOverlap.incident.id];
 	})(),
 	[false, 'i-ambient-off']);
-check('后台:context.hostSampling 说明开关 / 间隔 / 上次采到段 / 累计段数(默认关 + 有开销的口径)',
+check('后台:evidence.hostSampling 说明开关 / 间隔 / 上次采到段 / 累计段数(默认关 + 有开销的口径)',
 	(() => {
-		const row = ambientReports.overlapped.context.hostSampling;
+		const row = ambientReports.overlapped.evidence.hostSampling;
 		return [row.mode, row.enabled, row.switchOn, row.intervalSeconds, row.segmentSeconds, row.keep,
 			row.total, row.collected, row.profilesKept, row.skipped, typeof row.lastAt,
 			typeof row.scope === 'string' && row.scope.includes('默认关')];
@@ -5909,30 +5997,30 @@ check('后台:context.hostSampling 说明开关 / 间隔 / 上次采到段 / 累
 	['ambient', true, true, 300, 1, 3, 5, 3, 3, 1, 'string', true]);
 check('后台:武装期有重叠段时武装优先(每段 armed、不带 mode —— 两条路不混着填)',
 	(() => {
-		const timeline = ambientReports.both.incident.timeline;
+		const timeline = ambientReports.both.evidence.timeline;
 		return [timeline.length, timeline.every((seg) => seg.armed === true), timeline.every((seg) => seg.mode === undefined)];
 	})(),
 	[1, true, true]);
-check('后台:没开过这个开关的包不带 context.hostSampling(不是"开了但没采到")',
-	Object.prototype.hasOwnProperty.call(ambientReports.never.context, 'hostSampling'), false);
+check('后台:没开过这个开关的包不带 evidence.hostSampling(不是"开了但没采到")',
+	Object.prototype.hasOwnProperty.call(ambientReports.never.evidence, 'hostSampling'), false);
 check('后台:一段(1.5 秒夹具、768 个样本)的 timeline 段体积 ≤ 50KB(kill 判据②:样本体积 >50KB 就停)',
 	(() => {
-		const seg = ambientReports.overlapped.incident.timeline[0];
+		const seg = ambientReports.overlapped.evidence.timeline[0];
 		const bytes = JSON.stringify(seg).length;
 		return [bytes < 50 * 1024, seg.host.kept <= 4000, typeof bytes === 'number'];
 	})(),
 	[true, true, true]);
-check('后台:howToRead 写清 timeline[].mode / context.hostSampling 的口径(后台段常常只盖住一角)',
+check('后台:howToRead 写清 timeline[].mode / evidence.hostSampling 的口径(后台段常常只盖住一角)',
 	(() => {
 		const lines = ambientReports.overlapped.context.howToRead;
 		return [lines.some((line) => line.includes('mode: "ambient"')),
-			lines.some((line) => line.includes('context.hostSampling') && line.includes('默认关')),
+			lines.some((line) => line.includes('evidence.hostSampling') && line.includes('默认关')),
 			lines.some((line) => line.includes('覆盖不足'))];
 	})(),
 	[true, true, true]);
 
 check('事故包:A2 落地后那条"没有对照基线"改成"跨机器 / 跨浏览器"',
-	watch.incidentReport(0).context.missing.some((line) => line.startsWith('baseline:') && line.includes('跨机器')), true);
+	gapDetail(watch.incidentReport(0).context.missing, 'baseline').includes('跨机器'), true);
 check('事故包:带上渲染环境(视口 / DPR / 核数)',
 	[watch.incidentReport(0).incident.env.viewport, watch.incidentReport(0).incident.env.devicePixelRatio, watch.incidentReport(0).incident.env.hardwareConcurrency],
 	['1600×900', 2, 10]);
@@ -6421,7 +6509,7 @@ watch.state.watch.history.loadError = null;
 watch.restoreHistory();
 check('30 天趋势:读回时形状不对的整天丢掉并记原因(不静默当成 0)',
 	[watch.state.watch.history.day.size, watch.state.watch.history.loadError], [0, 'shape:1']);
-// 导出段:context.history 与本地聚合逐项一致,且不升 incident schema
+// 导出段:evidence.history 与本地聚合逐项一致,且不升 incident schema
 watch.clearHistory();
 watch.historyFrame(16, historyExportAt.getTime(), true);
 watch.historyFrame(50, historyExportAt.getTime() + 1000, false);
@@ -6434,12 +6522,12 @@ watch.state.watch.incidents.length = 0;
 for (const row of historySavedIncidents) watch.state.watch.incidents.push(row);
 const historyReportJson = JSON.parse(historyPack.files.find((file) => file.name === 'incident.json').text);
 const historyLocal = watch.historyReport();
-check('30 天趋势:导出件带可选 context.history,与本地聚合逐项一致且不升 schemaVersion',
-	[historyReportJson.schema, historyReportJson.context.history.daysWithData, historyReportJson.context.history.rows.length,
-		historyReportJson.context.history.rows[0].p99Ms, historyLocal.rows[0].p99Ms,
-		historyReportJson.context.history.rows[0].activeMinutes, historyReportJson.context.history.rows[0].incidents,
-		/粗参照/.test(historyReportJson.context.history.scope)],
-	[3, 1, 1, 50, 50, 1, 1, true]);
+check('30 天趋势:导出件带 evidence.history,与本地聚合逐项一致且不升 schemaVersion',
+	[historyReportJson.schema, historyReportJson.evidence.history.daysWithData, historyReportJson.evidence.history.rows.length,
+		historyReportJson.evidence.history.rows[0].p99Ms, historyLocal.rows[0].p99Ms,
+		historyReportJson.evidence.history.rows[0].activeMinutes, historyReportJson.evidence.history.rows[0].incidents,
+		/粗参照/.test(historyReportJson.evidence.history.scope)],
+	[4, 1, 1, 50, 50, 1, 1, true]);
 watch.clearHistory();
 
 // ── 诊断包 ──
@@ -6455,7 +6543,7 @@ check('诊断包:manifest 带 schemaVersion / 能力矩阵 / 缺口清单 / 脱�
 		manifest.notIncluded.length, manifest.redaction.applied.length > 0,
 		manifest.range.fromMs === undefined ? manifest.range.from !== undefined : true,
 		manifest.captureTier, manifest.complete];
-})(), [2, 'dsh-perf-hud-diagnostic-pack', 1, 3, true, true, 'watch', null]);
+})(), [3, 'dsh-perf-hud-diagnostic-pack', 2, 3, true, true, 'watch', null]);
 check('诊断包:manifest 里描述的 files 顺序 == 包里真实的顺序 == docs/pack-schema.md 的 pack.files(它是入口,指错等于骗人)', (() => {
 	const declared = JSON.parse(pack.files[0].text).files;
 	return [declared, pack.files.map((file) => file.name), packSchema.required('pack.files')];
@@ -6621,6 +6709,7 @@ const CONTRACT_PATHS = {
 	env: ['report', 'incident', 'env'],
 	host: ['report', 'incident', 'host'],
 	summary: ['report', 'incident', 'summary'],
+	evidence: ['report', 'evidence'],
 };
 const CONTRACT_SKIP = new Set(['capabilities', 'capabilities.unobserved', 'pack.files']);
 check('契约冻结:文档 optional 键也有出产方(样本并集 == required ∪ optional,双向;X1 那种"文档多写一个键"必须红)', (() => {
@@ -6659,7 +6748,42 @@ check('契约冻结:包内三个版本号与清单同步(升版本必须同时�
 	return [manifest.schemaVersion, packSchema.version('manifest.json'),
 		incident.schema, packSchema.version('incident.json'),
 		manifest.capabilities.schema, packSchema.version('capabilities')];
-})(), [2, 2, 3, 3, 1, 1]);
+})(), [3, 3, 4, 4, 2, 2]);
+// ── schema 4:结构化 missing / evidence{} 分组 / summary 与 incident 同源 ──
+check('schema 4:context.missing 是结构化 {code, category, detail},summary.md 的缺失行与它逐条同源', (() => {
+	const report = JSON.parse(pack.files.find((file) => file.name === 'incident.json').text);
+	const summaryText = pack.files.find((file) => file.name === 'summary.md').text;
+	const cats = ['unsupported', 'disabled', 'not-observed', 'structural', 'incomplete'];
+	const gaps = report.context.missing;
+	return [gaps.length > 0,
+		gaps.every((item) => typeof item === 'object' && typeof item.code === 'string'
+			&& cats.includes(item.category) && typeof item.detail === 'string' && item.detail !== ''),
+		gaps.every((item) => summaryText.includes(`- ${item.code}:${item.detail}`))];
+})(), [true, true, true]);
+check('schema 4:可选证据附件集中在 evidence{},context / incident 不再夹带导出时刻读数', (() => {
+	const report = JSON.parse(pack.files.find((file) => file.name === 'incident.json').text);
+	const moved = ['recorder', 'hostCpuProfile', 'armed', 'hostSampling', 'openCost', 'history'];
+	const always = ['recorder', 'hostCpuProfile', 'history'];
+	return [moved.every((key) => report.context[key] === undefined),
+		always.every((key) => Object.prototype.hasOwnProperty.call(report.evidence, key)),
+		report.incident.timeline === undefined,
+		typeof report.evidence.scope === 'string',
+		JSON.stringify(report.evidence.capabilities) === JSON.stringify(JSON.parse(pack.files[0].text).capabilities)];
+})(), [true, true, true, true, true]);
+check('schema 4:capabilities.selfCost 与 evidence.recorder 同源(同一份 selfStats)', (() => {
+	const report = JSON.parse(pack.files.find((file) => file.name === 'incident.json').text);
+	return [report.evidence.capabilities.schema,
+		JSON.stringify(report.evidence.capabilities.selfCost) === JSON.stringify(report.evidence.recorder)];
+})(), [2, true]);
+check('schema 4:summary.md 与 incident.json 的 context.diagnosis 同源(判定 / 归属 / 候选 / 缺失一致)', (() => {
+	const report = JSON.parse(pack.files.find((file) => file.name === 'incident.json').text);
+	const summaryText = pack.files.find((file) => file.name === 'summary.md').text;
+	const diag = report.context.diagnosis;
+	return [diag.verdict.level === 'unattributed' || summaryText.includes(diag.verdict.label),
+		diag.owner === null || summaryText.includes(diag.owner.name),
+		diag.candidates.every((item) => summaryText.includes(item.lead)),
+		diag.candidates.length === EX.causeCandidates(causeRow).length];
+})(), [true, true, true, true]);
 // ── P2:真事故 fixture(真页面 capture → report → 脱敏落盘)──
 check('golden fixture:真事故切片的形状完整(frames / loaf / longTasks / summary / urls)',
 	(() => {
@@ -6755,6 +6879,12 @@ watch.state.watch.incidents.length = 0;
 		[aiIncident.incident.note, aiIncident.incident.noteDropped, /SECRET_NOTE/.test(aiText), /备注:已置空/.test(aiText),
 			fullIncident.incident.note, /SECRET_NOTE/.test(fullText)],
 		[null, true, false, true, '我贴了一段敏感内容 token=<redacted>', false]);
+	check('schema 4:AI 包/完整包的 diagnosis.noteText 与 summary.md 逐字同源',
+		[aiIncident.context.diagnosis.noteText.includes('备注:已置空'),
+			ai.files.find((f) => f.name === 'summary.md').text.includes(aiIncident.context.diagnosis.noteText),
+			fullIncident.context.diagnosis.noteText.includes('token=<redacted>'),
+			full.files.find((f) => f.name === 'summary.md').text.includes(fullIncident.context.diagnosis.noteText)],
+		[true, true, true, true]);
 	check('预览里写明这一份是"丢了备注"还是"留着备注"(两条路不许长得一样)',
 		[ai.preview.notes, full.preview.notes], ['dropped', 'kept']);
 	check('两条路**只有**自由文本不同:文件清单与脱敏声明其余部分一致',

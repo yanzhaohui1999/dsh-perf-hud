@@ -190,6 +190,7 @@ await withPage({ url: opt('url', undefined), port: Number(opt('port', '9373')) }
 		const preview = window.__perfHud.preview(id);
 		const text = built.files.map((file) => file.text).join(String.fromCharCode(10));
 		const manifest = JSON.parse(built.files.find((file) => file.name === 'manifest.json').text);
+		const incident = JSON.parse(built.files.find((file) => file.name === 'incident.json').text);
 		const causes = window.__perfHud.causes(id);
 		history.replaceState({}, '', '/');
 		return {
@@ -198,6 +199,11 @@ await withPage({ url: opt('url', undefined), port: Number(opt('port', '9373')) }
 			sections: ['## 1. 摘要', '## 2. 最可能的假设', '## 3. 缺失的证据', '## 4. 下一步验证', '## 5. 元信息']
 				.filter((head) => built.files[1].text.includes(head)).length,
 			manifest: [manifest.schemaVersion, manifest.capabilities.schema, manifest.redaction.applied.length > 0, manifest.notIncluded.length],
+			incidentSchema: [incident.schema,
+				Array.isArray(incident.context.missing) && incident.context.missing.every((item) => typeof item === 'object' && typeof item.code === 'string'),
+				incident.context.diagnosis !== null && typeof incident.context.diagnosis === 'object',
+				incident.evidence !== null && typeof incident.evidence.capabilities === 'object',
+				incident.context.recorder === undefined && incident.incident.timeline === undefined],
 			capLeaves: Object.keys(manifest.capabilities.renderer).length,
 			previewFiles: preview.files.length,
 			previewExcludes: preview.excludes.length,
@@ -210,8 +216,10 @@ await withPage({ url: opt('url', undefined), port: Number(opt('port', '9373')) }
 	check('诊断包:凭据进不去(真 location 里塞了 token / api_key)', pack.hasSecret, false);
 	check('诊断包:摘要五段齐全', pack.sections, 5);
 	check('诊断包:manifest 带 schemaVersion / 能力矩阵 / 脱敏 / 不含清单',
-		[pack.manifest[0], pack.manifest[1], pack.manifest[2], pack.manifest[3] > 0], [2, 1, true, true]);
+		[pack.manifest[0], pack.manifest[1], pack.manifest[2], pack.manifest[3] > 0], [3, 2, true, true]);
 	check('诊断包:能力矩阵 renderer 一组齐全(>= 6 个叶子)', pack.capLeaves >= 6, true);
+	check('诊断包:真页面 incident.json 是 schema 4(结构化 missing / diagnosis / evidence,无旧路径)',
+		pack.incidentSchema, [4, true, true, true, true]);
 	check('诊断包:预览列出文件与排除项', [pack.previewFiles, pack.previewExcludes >= 3], [4, true]);
 	check('诊断包:候选原因每条都带支持与限制、出处三档', pack.causeShape, true);
 	console.log(`     包 = ${pack.files.join(' / ')} · 候选 ${JSON.stringify(pack.causeLeads)}`);

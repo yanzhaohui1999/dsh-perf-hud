@@ -30,6 +30,7 @@ dsh plugin --profile web add dsh-perf-hud
 
 | DSH | 验收时间 | 五个真页面验收器 |
 |---|---|---|
+| `0.4.0-rc.1` | 2026-12-27 | 全绿（隔离 profile） |
 | `0.3.0-rc.2` | 2026-12-14 | 全绿（隔离 profile） |
 | `0.2.1-rc.3` | 2026-11-07 | 全绿 |
 | `0.2.1-rc.1` | 2026-10-19 ~ 11-04 | 全绿 |
@@ -90,9 +91,9 @@ v1.1.0,已发布。主体不是仪表盘,而是**行车记录仪**:默认零插�
 
 五项都不改默认采集档:武装窗口与后台宿主采样要手动打开,另外三项自动记录。
 
-**武装窗口** —— 卡顿详情(点主界面的事故行)结论层有「武装 60 秒」:窗口内临时装上深录插桩 + 精确归因,宿主每 10 秒采一段 CPU profile(最多 12 段);下一次过线的卡顿会带 `env.armed` 与文件 / 行号,宿主可用时还会带 `incident.timeline[]`。超时、点「取消」、关 HUD 或关深录都会还原到窗口前的档位,刷新页面也会退出窗口(状态只在本页内存里);窗口里没等到卡顿就不会新增事故(已采到的宿主段仍留在内存里,等下一次导出)。用法:点按钮,或 `__perfHud.arm(60)` → `armed()` → `disarm()`;宿主半没加载时客户端仍会武装,只是面板照实写「宿主采样未开」。
+**武装窗口** —— 卡顿详情(点主界面的事故行)结论层有「武装 60 秒」:窗口内临时装上深录插桩 + 精确归因,宿主每 10 秒采一段 CPU profile(最多 12 段);下一次过线的卡顿会带 `env.armed` 与文件 / 行号,宿主可用时还会带 `evidence.timeline[]`。超时、点「取消」、关 HUD 或关深录都会还原到窗口前的档位,刷新页面也会退出窗口(状态只在本页内存里);窗口里没等到卡顿就不会新增事故(已采到的宿主段仍留在内存里,等下一次导出)。用法:点按钮,或 `__perfHud.arm(60)` → `armed()` → `disarm()`;宿主半没加载时客户端仍会武装,只是面板照实写「宿主采样未开」。
 
-**30 天趋势** —— 不用开:HUD 开着时按天聚合活跃分钟、帧 p50/p99、最差帧、流式 / 空闲秒和事故数,只留 30 个日历日,存在 `dsh-perf-hud:history:v1`,不存原始帧、不占事故留存的 3MiB。主界面「最近趋势」下方会出现一排柱子(柱高 = 当天 p99,封顶 500ms),悬停看当天数字;攒到第一天数据之前不渲染。用法:正常开着 HUD 用;`__perfHud.history()` 或事故包里的 `context.history` 拿同一份日聚合。分位取直方图桶上沿,是粗参照,不是回归判定。
+**30 天趋势** —— 不用开:HUD 开着时按天聚合活跃分钟、帧 p50/p99、最差帧、流式 / 空闲秒和事故数,只留 30 个日历日,存在 `dsh-perf-hud:history:v1`,不存原始帧、不占事故留存的 3MiB。主界面「最近趋势」下方会出现一排柱子(柱高 = 当天 p99,封顶 500ms),悬停看当天数字;攒到第一天数据之前不渲染。用法:正常开着 HUD 用;`__perfHud.history()` 或事故包里的 `evidence.history` 拿同一份日聚合。分位取直方图桶上沿,是粗参照,不是回归判定。
 
 **打开耗时** —— 不用开:HUD 开着时点一个未选中的会话行,计时到「正文节点出现 + 正文 ≥1200 字符 + 该行选中」为止;最近 20 次只留在内存里(刷新即清),主界面「最近趋势」下会出现一行 `打开 1.4s`。只读正文字符数,不读内容,也不记标题 / ID。用法:像平常一样点会话;`__perfHud.openCost()` 看 ring(最近 20 次)、p50/p95 和正在等的那一次。限制:只量鼠标点击(键盘切换不算),30 秒没等到就放弃;单次读数跨运行有 ±20–70ms 抖动。
 
@@ -125,7 +126,7 @@ v1.1.0,已发布。主体不是仪表盘,而是**行车记录仪**:默认零插�
 1. **先看标题栏的场景标签**(`流式` / `空闲 Ns`),它是解读所有数字的前提;空闲基线要 60 秒净增为 0 才算真的空闲。
 2. **帧严重度只有一个口径**:`max(blocking, 帧时长)` —— 判据、排序、标签共用同一个函数;`blocking = 0` 不等于没卡。
 3. **每条证据都标出处**:直接测量 / 归因推断 / 无法确认三档;不会把推断写成"根因"。
-4. **缺什么会写出来**:`context.missing` 按 `前缀:说明` 给(如 `precise:`、`loaf-pkg:`、`host-snapshot:`),前缀表由 [诊断 Skill §2.6](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md) 定义、`tools/gen-prefix-table.mjs` 生成。
+4. **缺什么会写出来**:`context.missing` 每项为 `{ code, category, detail }`(如 `precise` / `loaf-pkg` / `host-snapshot`),code 表由 [诊断 Skill §2.6](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md) 定义、`tools/gen-prefix-table.mjs` 生成。
 5. **实时与历史是两个上下文**,分流只在 `detailContext()` 一处:详情区第一行会写明 `实时监控 · 当前帧` 还是 `历史事故 i12 · 历史帧 3/305`,不混数据源。
 6. **取值卡的那一条**:工具箱清单按严重度排(索引 0 最差);「看这一帧」会把上下文切到历史事故,数据全部来自事故包,所以跨会话读回也能逐帧回放。
 
@@ -137,13 +138,13 @@ v1.1.0,已发布。主体不是仪表盘,而是**行车记录仪**:默认零插�
 |---|---|
 | `manifest.json` | 格式版本、采集档位、**能力矩阵**(哪一层采到了 / 没采到 / 为什么)、脱敏声明、不含什么 |
 | `summary.md` | 人读摘要,固定五段:摘要 / 最可能的假设 / 缺失的证据 / 下一步验证 / 元信息 |
-| `incident.json` | 结构化原始证据(帧 / LoAF / 窗口内 longtask / 交互 / 环境 / 跨会话基线);宿主 CPU 采样与帧环重叠时另带 `timeline[]`(可选,回答这一段卡在宿主还是页面;来源可以是手动采样 / 武装窗口 / 设置页那个**默认关**的后台采样,每段带 `armed` 或 `mode: "ambient"`) |
+| `incident.json` | 结构化原始证据(帧 / LoAF / 窗口内 longtask / 交互 / 环境 / 跨会话基线);宿主 CPU 采样与帧环重叠时另带 `evidence.timeline[]`(可选,回答这一段卡在宿主还是页面;来源可以是手动采样 / 武装窗口 / 设置页那个**默认关**的后台采样,每段带 `armed` 或 `mode: "ambient"`) |
 | `README.md` | 这份包是什么、隐私口径 |
 
 - **导出前先预览**:写着将要包含什么、脱了什么、少了什么;**给 AI** 的那条会把自由文本(你敲的备注)置空并标 `noteDropped: true`,完整导出保留。
 - **脱敏是减法,不是匿名化**:页面地址只留 origin + path(查询串整段丢);脚本 URL 去协议与主机、保留 `rev`;敏感参数的值换 `<redacted>`;`/Users/<名>` 换 `~`;UA 只留主版本 + 系统。本来就没采:聊天正文、提示词、Cookie、Token、请求头 —— **正文只读字符数、不读内容**(打开 / 切换耗时那一层要判断"正文到了没有",读一次 `textContent.length`),其余层不碰正文 DOM。`context.redaction` 三个数组如实交代做了什么、没做什么。
 - **本地回放(仓库内)**:`preview/replay.html` 拖进 zip / incident.json 就能看 —— 帧条、按包、可疑脚本、longtask,并**并列显示**"包内 summary"与"回放器从 frames 现算"的逐项差异(不一致直接标红)。离线断言见 `tests/replay.mjs`。
-- **宿主 + 页面同一时间轴**:先 `__perfHud.cpuProfile(5)` 采一段宿主 CPU,复现卡顿后导出那条事故 —— `incident.timeline[0].share.hostPct` 给「宿主占比 X%」,`host.samples[]` / `frames[]` 是两段可复核的原始序列(只给百分比不算完)。验收命令:`node tools/check-timeline.mjs`。
+- **宿主 + 页面同一时间轴**:先 `__perfHud.cpuProfile(5)` 采一段宿主 CPU,复现卡顿后导出那条事故 —— `evidence.timeline[0].share.hostPct` 给「宿主占比 X%」,`host.samples[]` / `frames[]` 是两段可复核的原始序列(只给百分比不算完)。验收命令:`node tools/check-timeline.mjs`。
 - **人读一份事故**:`node tools/inspect-incident.mjs <file.json>`(帧条带 / 窗口内 longtask / LoAF / 按耗时排序的脚本);**交给 AI**:直接给它那份 `-ai.zip` —— 随包发货的 [诊断 Skill](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md) 会按 §2.1 的字段表与 §2.6 的前缀表读它。
 
 ### 控制台 API 与存储键位
@@ -183,7 +184,7 @@ node tests/compat.mjs        # 17 条:上一版 schemaVersion 的夹具包喂当
 node tests/replay.mjs        # 9 条:回放站读包,现算摘要与包里 summary 逐项一致
 node tools/render-smoke.mjs  # 离线渲染冒烟:六个屏 + 关闭态各渲染一遍(不需要浏览器)
 node tools/gen-prefix-table.mjs --check  # 诊断 Skill §2.6 的前缀表与 capabilityMissing() 一致
-# 943 条断言 + 一条冒烟,离线,无需 DSH 在跑;npm test 一条命令跑完
+# 954 条断言 + 一条冒烟,离线,无需 DSH 在跑;npm test 一条命令跑完
 ```
 
 改到面板渲染 / `apply()` / `start()` 时**再跑一次真页面验收**(要浏览器 + 本机 `dsh web`,不进 CI):`node tools/check-panel.mjs`(必跑),`check-incident` / `check-counts` / `check-storage` / `check-interaction` 视改动。规则、提交规范、状态四片与全部门禁见 [AGENTS.md](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/AGENTS.md);供应链与发版门槛见 [REVIEW.md](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/REVIEW.md)。

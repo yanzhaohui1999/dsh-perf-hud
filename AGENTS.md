@@ -61,12 +61,12 @@
 
 | 位置 | 是什么 | 谁读 / 什么时候 |
 |---|---|---|
-| `client.js` | 浏览器半:采集 / 归因 / 面板状态 / `apply` + 同步包装(约 5.0k 行) | 改客户端行为 |
-| `client.*.js` | 包内分片 6 片:model 约 4.3k / ui 约 1.7k / watch 约 0.9k / i18n 约 0.5k / tools 230 / pack 135 行 | 改分片后 **`touch client.js`** 再刷新(见「改动的生效方式」);清单见下面「代码分片」 |
+| `client.js` | 浏览器半:采集 / 归因 / 面板状态 / `apply` + 同步包装(约 4.6k 行) | 改客户端行为 |
+| `client.*.js` | 包内分片 10 片:model 约 4.5k / ui 约 1.8k / watch 约 0.9k / host 约 0.8k / i18n 约 0.6k / state-machine 371 / state 285 / probe 286 / tools 230 / pack 135 行 | 改分片后 **`touch client.js`** 再刷新(见「改动的生效方式」);清单见下面「代码分片」 |
 | `index.js` | 宿主半:事件循环与 bundle 代理两个探针 + 路由(约 0.8k 行) | 改宿主行为,必须重启 |
 | `cordis.patch.yml` | 把本包挂进 profile 的一行声明 | **只读**,不当配置面(§1) |
 | `locale/en.json` | 插件登记信息(title / description),**不是**面板词典(中英词典都在 `client.i18n.js`) | 发版 / 改市场卡片文案 |
-| `tests/` | 五套离线断言(943 条)+ 两套线上 + `fixtures/incident-real.json` + 契约清单解析器 `schema.mjs` | 每次改完(§3) |
+| `tests/` | 五套离线断言(954 条)+ 两套线上 + `fixtures/incident-real.json` + 契约清单解析器 `schema.mjs` | 每次改完(§3) |
 | `preview/` | 面板设计对比页 + **事故回放站** `replay.html`(零依赖,拖 zip 进来;读包口径在 `replay-core.js`) | 读包 / 改设计时 |
 | `tools/` | `cdp.mjs` 是底座;五个 `check-*.mjs` 是真页面验收器;`dead-code` / `measure-cost` / `inspect-incident` / `shots` 是人工工具 | 改渲染 / `apply` / `start` 后至少跑 `check-panel` |
 | `docs/` | 九份参考文档(含 [pack-schema](docs/pack-schema.md))+ `images/`(9 张 README 截图)+ `plans/`(按日期归档 + 索引,含 1.0 验收档案) | 按需查,别通读(§9) |
@@ -87,6 +87,10 @@
 
 | 分片 | 内容 | 何时装载 |
 |---|---|---|
+| `client.state.js` | 状态四片单一真源(`createState`) | 最先,`apply()` 串行等它 |
+| `client.state-machine.js` | 宿主 CPU / 武装 / 后台 / 打开耗时纯状态机(28 个函数) | 第二,`apply()` 串行等它 |
+| `client.probe.js` | DOM 写入 / 调度点 / React fiber 插桩与还原 | 与下面几片并行 |
+| `client.host.js` | 宿主事件循环 / 链路 / CPU / 武装 / 后台采样 | 同上 |
 | `client.model.js` | 证据链 / 能力矩阵 / 可能原因 / 诊断包 / 视图模型(159 个函数) | `apply()` 与渲染前 |
 | `client.watch.js` | 守夜层:observer 回调 / 事故组装 / 落盘(20 个函数) | 同上(采集前) |
 | `client.ui.js` | 全部渲染 | `PerfHudGate` |
@@ -120,15 +124,15 @@ cookie 三步、验收器清单、401/404 判据、`check-incident` 的 DOM 约�
 
 ## 3. 测试与门禁
 
-**每次改完必须跑五套件**(合计 **943** 条;改文案还要顺带跑长度预算与单位一致性断言):
+**每次改完必须跑五套件**(合计 **954** 条;改文案还要顺带跑长度预算与单位一致性断言):
 
 ```sh
 node tests/attribution.mjs   # 11 条:客户端脚本 URL 形状 → 包名 / bundle key
-node tests/logic.mjs         # 806 条:从 client.js 与分片抽真函数进沙箱 + 静态检查 + 长度预算 + 契约冻结
+node tests/logic.mjs         # 815 条:从 client.js 与分片抽真函数进沙箱 + 静态检查 + 长度预算 + 契约冻结
 node tests/host.mjs          # 100 条:用假 ctx 驱动真实 index.js(路由 / 事件循环 / confirm 安全线)
-node tests/compat.mjs        # 17 条:上一版 schemaVersion 的夹具包 + 真 0.9.0 导出包(契约没漂 + 缺键必红)
+node tests/compat.mjs        # 19 条:上一版 schemaVersion 的夹具包 + 真 0.9.0 导出包(契约没漂 + 缺键必红)
 node tests/replay.mjs        # 9 条:回放站读包(含 zip),现算摘要 == 包里 summary
-node tools/render-smoke.mjs  # 离线渲染冒烟:六个屏 + 关闭态各渲染一遍(不计入上面的 943)
+node tools/render-smoke.mjs  # 离线渲染冒烟:六个屏 + 关闭态各渲染一遍(不计入上面的 954)
 ```
 
 一条命令跑完:`npm test`。线上(先按 [环境与验证](docs/verification.md) 换 cookie):
@@ -140,7 +144,7 @@ DSH_COOKIE=… node tests/live-host.mjs        # 真实路由;退出码 3 = 宿�
 
 测试写法约定:
 
-- **测线上那份代码**:`logic.mjs` 用 `new Function(source + 'return {…}')` 把真函数抽进最小环境,新增函数想被测就加进 `pieces` 列表 + 在桩里补它用到的键。**不要另写一份等价实现来测。** 诊断 / 视图模型、守夜层、词典已搬进 `client.model.js` / `client.watch.js` / `client.i18n.js`:`extract()` 是**分片优先**(同 header 在任一分片里能找到就抽那份),静态检查用 `allSource`(主文件 + 四个分片)。
+- **测线上那份代码**:`logic.mjs` 用 `new Function(source + 'return {…}')` 把真函数抽进最小环境,新增函数想被测就加进 `pieces` 列表 + 在桩里补它用到的键。**不要另写一份等价实现来测。** 诊断 / 视图模型、守夜层、词典已搬进 `client.model.js` / `client.watch.js` / `client.i18n.js`:`extract()` 是**分片优先**(同 header 在任一分片里能找到就抽那份),静态检查用 `allSource`(主文件 + 九个分片)。
 - ⚠️ **`logic.mjs` 里有三个沙箱**(纯函数盒 / 导出盒 `newPieces` / 守夜盒 `watchBox`),各有自己的 `pieces` 列表与桩。往 `client.js` 加一个函数或常量之后,要把它加进**每一个用到它的盒子** —— 漏一个不会立刻报错,而是等那个盒子跑起来才 `ReferenceError`(实测:`WATCH_EVENT_MS` 只在导出盒里被 `snapshot()` 引用,守夜盒里反而先绿;`pruneIncidents` 漏在守夜盒里时,前面的断言全过、最后一个盒子才炸)。守夜盒的 `state` 是**手写桩**,新状态位还要在桩里补上。
 - **口径有歧义就加断言,不要加注释**:注释不能防回归,断言能。
 - **词典两条断言是一对(2026-10-13 补)**:死键那条管"词典里没人用",**反向那条**管"用了但词典里没有" —— 后者更隐蔽:`translate` 会退回 key 本身,面板 / 导出件上**直接印出** `exportPreviewCopy` / `viewIncident` 这种内部键名,而三套件与死键断言都不响(实测一次踩了 8 个)。加文案时两条都要绿。

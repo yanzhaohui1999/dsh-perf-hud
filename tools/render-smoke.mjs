@@ -100,18 +100,9 @@ const { createUi } = loadChunk(uiSource, 'client.ui.js')
 const dict = DICT.zh
 const translate = (key) => (Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : key)
 
-// 状态字面量直接从 client.js 里抽(与 logic.mjs 同一手法):渲染层读的字段必须与线上同形。
-const literal = (() => {
-	const start = clientSource.indexOf('const state = {')
-	let depth = 0
-	const from = clientSource.indexOf('{', start)
-	for (let i = from; i < clientSource.length; i += 1) {
-		if (clientSource[i] === '{') depth += 1
-		else if (clientSource[i] === '}') { depth -= 1; if (depth === 0) return clientSource.slice(from, i + 1) }
-	}
-	throw new Error('client.js 里找不到 state 字面量')
-})()
-const freshState = () => new Function('TALLY_TREND_SHORT_MS', 'TALLY_TREND_LONG_MS', `return ${literal}`)(3600000, 604800000)
+// 状态四片直接装载 client.state.js 的真 createState:渲染层读的字段与线上同源。
+const { createState } = loadChunk(read('client.state.js'), 'client.state.js')
+const freshState = () => createState({ TALLY_TREND_SHORT_MS: 3600000 })
 
 // ───────────────────────── 语义桩:渲染路径要跨过的最小事实 ─────────────────────────
 function makeDeps(state) {

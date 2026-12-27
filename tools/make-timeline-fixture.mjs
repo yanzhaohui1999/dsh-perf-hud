@@ -4,7 +4,7 @@
  *
  *   node tools/make-timeline-fixture.mjs [output]
  *
- * 为什么要有它:事故里的 `incident.timeline` 不是拿两个数组硬凑出来的 —— 它依赖一个
+ * 为什么要有它:事故里的 `evidence.timeline` 不是拿两个数组硬凑出来的 —— 它依赖一个
  * 真实的时间基准(宿主 `meta.startedAt/endedAt` 是墙钟毫秒,`.cpuprofile` 的
  * `startTime/endTime` 是 V8 自己的微秒时钟)。这份工具用 `node:inspector` 采一段**真的**
  * CPU profile,同时在同一个进程里按 ~60fps 记录"帧",并故意在已知的帧里烧 CPU:

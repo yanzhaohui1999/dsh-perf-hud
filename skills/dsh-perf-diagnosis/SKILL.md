@@ -85,7 +85,7 @@ __perfHud.causes('latest')   // 候选原因（带支持 / 限制 / 出处）
 | 字段 | 含义 | 读的时候注意 |
 |---|---|---|
 | `kind` | 固定为 `dsh-perf-hud-diagnostic-pack` | 不匹配就不是本插件的包 |
-| `schemaVersion` | 诊断包格式版本 | 本技能按 2 写；文件里更高就先说明版本差异，不要猜新字段 |
+| `schemaVersion` | 诊断包格式版本 | 本技能按 3 写；文件里更高就先说明版本差异，不要猜新字段 |
 | `complete` | `true` / `false` / `null` | `false` = 采集丢过记录；`null` = 老包没有 `integrity`，**不知道**，不要当完整 |
 | `captureTier` | 导出时刻的 `watch` / `deep` | 不是事故当时的档位；事故当时看 `incident.env.deep` / `precise` / `instrumented`。深录档通常同时打开精确归因，但包名 / 文件 / 行号到底有没有，最终看 `pkgVia` |
 | `range` | 事故窗口与前后摇 | 与 `incident.window` 对得上 |
@@ -101,17 +101,18 @@ __perfHud.causes('latest')   // 候选原因（带支持 / 限制 / 出处）
 | 字段 | 含义 |
 |---|---|
 | `kind` | `perf-hud-incident` |
-| `schema` | 事故包 schema；本技能按 3 写（3 = 带 `incident.integrity`） |
+| `schema` | 事故包 schema；本技能按 4 写（4 = 结构化 `missing` + `evidence{}` 附件分组 + 与 `summary.md` 同源） |
 | `exportedAt` | 导出时刻，不是事故时刻 |
-| `context` | 事故的"口径与缺口"：`page` / `scenario` / `watch` / `tally` / `sessionBaselines` / `recorder` / `thresholds` / `missing` / `howToAdd` / `howToRead` / `redaction` |
+| `context` | 事故的"口径与缺口"：`page` / `scenario` / `watch` / `tally` / `sessionBaselines` / `diagnosis`(与 `summary.md` 同源) / `thresholds` / `missing` / `howToAdd` / `howToRead` / `redaction` |
+| `evidence` | 可选证据附件：`capabilities` / `recorder` / `history` / `hostCpuProfile` / `armed` / `hostSampling` / `openCost` / `timeline`，见 §2.2.1 |
 | `incident` | 结构化证据本体，见下 |
 
 **时间基准不要混**：
 
 - 事故当时：`incident.at`（墙钟）、`incident.atPerfMs`（perf 毫秒）、`incident.window`、`frames[].t`、`loaf[].t`、`longTasks[].at`；
-- 导出时刻：`manifest.exportedAt`、`manifest.captureTier`、`manifest.instrumented`、`context.tally`、`context.recorder`、`manifest.capabilities`、`context.sessionBaselines`。
+- 导出时刻：`manifest.exportedAt`、`manifest.captureTier`、`manifest.instrumented`、`context.tally`、`evidence.recorder`、`manifest.capabilities`、`evidence.capabilities`、`context.sessionBaselines`。
 
-例如：`context.recorder` 是导出时记录器自己的开销，不是事故那一刻的开销；`manifest.capabilities` 反映导出时的采集层状态，不代表事故当时——采集档位看 `incident.env.precise` / `instrumented` / `deep`。
+例如：`evidence.recorder`（与 `manifest.capabilities.selfCost` 同一份）是导出时记录器自己的开销，不是事故那一刻的开销；`manifest.capabilities` 反映导出时的采集层状态，不代表事故当时——采集档位看 `incident.env.precise` / `instrumented` / `deep`。
 
 **`context` 里有两套计数，不要混用**：
 
@@ -125,6 +126,10 @@ __perfHud.causes('latest')   // 候选原因（带支持 / 限制 / 出处）
 `context.thresholds` 给出这份包的判据（触发线 / gap 线 / 前摇后摇 / 留存上限 / 手动回退）。**不要背固定数值**；引用"超过阈值"时用它。
 
 `context.sessionBaselines` 是跨会话的帧分布（每个会话一条），只是粗参照，**不是回归判定**；同一会话内的对照看 `incident.baseline`。
+
+### 2.2.1 `evidence`：可选证据附件（schema 4）
+
+`context` / `incident` 是核心事实，`evidence{}` 集中放可选附件：`scope`、`capabilities`（与 `manifest.capabilities` 同一份）、`recorder`（记录器自计时，与 `capabilities.selfCost` 同一份）、`history`、`hostCpuProfile`，以及可选的 `armed` / `hostSampling` / `openCost` / `timeline`。除 `timeline` 与事故窗口对齐外，其余都是**导出时刻**的读数，不要和 `incident.frames` / `incident.summary` 相加；schema ≤3 的老包里这些段散落在 `context` / `incident.timeline`，按本文对应小节读形状即可。
 
 ### 2.3 `incident` 本体
 
@@ -206,7 +211,7 @@ __perfHud.causes('latest')   // 候选原因（带支持 / 限制 / 出处）
 
 ### 2.5 `capabilities`：哪一层采到了
 
-`capabilities` 在 `manifest.json` 里（也在 `__perfHud.capabilities()`），**不在** `incident.json` 里。只拿到单份 `incident.json` 时，用 `context.missing` + `incident.env` 还原档位。
+`capabilities` 在 `manifest.json` 里（也在 `__perfHud.capabilities()` 和 schema 4 的 `evidence.capabilities` 里）。只拿到单份 schema 4 的 `incident.json` 时直接读 `evidence.capabilities`；更老的包用 `context.missing` + `incident.env` 还原档位。
 
 形状：
 
@@ -226,29 +231,29 @@ unobserved: [ { id, reason } ]
 
 ### 2.6 `missing` / `howToAdd` / `howToRead`
 
-`context.missing` 是**字符串数组**，大多数行形如 `前缀:说明`。前缀是类别，不是错误码。它回答的是"这份包缺什么"，可能是下面五类之一：
+`context.missing` 是**结构化对象数组**，每项 `{ code, category, detail }`：`code` 是机器可读的类别标识（不是错误码），`category` 是五档枚举之一，`detail` 是给人看的说明。它回答的是"这份包缺什么"。`summary.md` 里的 `- code:detail` 与它是同一份事实（schema 4 起同源）。老包（schema ≤3）里它是 `前缀:说明` 字符串数组，按冒号前那段查同一张表即可。
 
 <!-- prefix-table:start(由 tools/gen-prefix-table.mjs 生成,别手改) -->
 | 类别 | 例子 | 读法 |
 |---|---|---|
-| 平台 / 浏览器不支持 | `loaf:`(unsupported)、`interaction-timing:`(unsupported) | 这一层本来就没有,换数据源(longtask / DevTools) |
-| 没开 | `precise:`、`instrumentation:`、`interaction-timing:`(off) | 下一次按 `howToAdd` 开对应档位再抓;**这一条补不了** |
-| 这个窗口没发生 / 没到阈值 | `loaf-scripts:`(这一帧没有脚本)、`interaction-timing:`(窗口内 0 条) | 不是故障,也不等于"没有 JS / 用户没操作" |
-| 结构上不采 | `devtools-trace:`、`compositor:`、`interaction-breakdown:`、`element-timing:`(DSH DOM 上没有 elementtiming,恒 0)、`baseline:`(跨机器 / 跨浏览器基线) | 要这些只能走 DevTools / Chrome trace / 别的机器;别假装包里有 |
-| 采集丢了 / 还没采到 | `window-integrity:`、`recorder-cost:`(`samples = 0`)、`host:`(没有宿主快照)、`host-snapshot:`(有快照,但采在事故之前 / 之后,未必覆盖卡顿瞬间)、`loaf-pkg:`(这几条脚本没定到包名,冒号后是没定到的原因分布)、`host-cpuprofile:`(没自动采) | 这一条的证据不完整;`recorder-cost` 的 0 是"空",不是"零成本" |
+| 平台 / 浏览器不支持 | `loaf:`、`interaction-timing:` | 这一层本来就没有,换数据源(longtask / DevTools) |
+| 没开 | `loaf:`、`instrumentation:`、`precise:`、`interaction-timing:` | 下一次按 `howToAdd` 开对应档位再抓;**这一条补不了** |
+| 这个窗口没发生 / 没到阈值 | `loaf-scripts:`(这一帧没有脚本)、`interaction-timing:` | 不是故障,也不等于"没有 JS / 用户没操作" |
+| 结构上不采 | `devtools-trace:`、`element-timing:`(DSH DOM 上没有 elementtiming,恒 0)、`interaction-breakdown:`、`compositor:`、`baseline:`(跨机器 / 跨浏览器基线) | 要这些只能走 DevTools / Chrome trace / 别的机器;别假装包里有 |
+| 采集丢了 / 还没采到 | `loaf-pkg:`(这几条脚本没定到包名,detail 是没定到的原因分布)、`recorder-cost:`(`samples = 0`)、`host:`(没有宿主快照)、`host-cpuprofile:`(没自动采)、`host-snapshot:`(有快照,但采在事故之前 / 之后,未必覆盖卡顿瞬间)、`window-integrity:` | 这一条的证据不完整;`recorder-cost` 的 0 是"空",不是"零成本" |
 <!-- prefix-table:end -->
 
 > ⚠️ **这张表是生成出来的,别手改**：`node tools/gen-prefix-table.mjs` 从 `capabilityMissing()` 的
-> `missing.push('前缀:…)` 重写它；`--check` 只核不写，CI 跑的就是这一条 —— 改了代码里的前缀却没重跑
-> 生成器，发版路径会红。分类与读法是人写的判断（在生成器的 `CATEGORIES` 里），前缀集合是代码给的：
-> 双向核对，代码有而表里没有 / 表里有而代码已不生成，都直接失败。第二道网是 `tests/logic.mjs`
-> 的「缺失声明的前缀集合与诊断 Skill §2.6 的前缀表一一对应」。
-> 读包时看到的每一个前缀都该在这张表里找得到 —— 找不到的那个是**新版本**的前缀，按冒号后的说明读，
+> `missing.push(gap('code', 'category', 'detail'))` 重写它；`--check` 只核不写，CI 跑的就是这一条 ——
+> 改了代码里的 code / category 却没重跑生成器，发版路径会红。code 与 category **都来自代码**，
+> 分类的中文标题与读法写在生成器的 `CATEGORIES` 里；第二道网是 `tests/logic.mjs` 的
+> 「缺失声明的 code 集合与诊断 Skill §2.6 的分类表一一对应」。
+> 读包时看到的每一个 code 都该在这张表里找得到 —— 找不到的那个是**新版本**的 code，按 `detail` 读，
 > 别硬套旧类别。
 
-同一个前缀可能落在不同类别：`interaction-timing:` 可能是浏览器不支持、观察器没开，或只是这个窗口里没有达到阈值的事件。**必须读冒号后的说明**，不能只看前缀。
+同一个 code 可能落在不同类别：`interaction-timing` 可能是浏览器不支持、观察器没开，或只是这个窗口里没有达到阈值的事件。**按 `category` 分流，并读 `detail`**，不能只看 `code`。
 
-`context.howToAdd` 是一组补齐办法（不逐条对应）；`context.howToRead` 是包里自带的读法说明，**先通读一遍再下结论**。两者都可能随版本增减，按"前缀冒号前的类别"读，不要背全表。
+`context.howToAdd` 是一组补齐办法（不逐条对应）；`context.howToRead` 是包里自带的读法说明，**先通读一遍再下结论**。两者都可能随版本增减，按 `missing[].category` 读，不要背全表。
 
 深录没开时，`capabilities.renderer.domWrites` 会是 `off`，但 `missing` 里不一定有一行专门的 `instrumentation:`（那一行只在 HUD 本身关闭时出现）。所以"没开"也可能只体现在能力矩阵与 `incident.env` 里。
 
@@ -273,7 +278,7 @@ unobserved: [ { id, reason } ]
 - **`longTasks` 不是慢帧清单**。条数通常远少于超线帧；它回答"谁在调度点 / fiber / DOM 写入上被看到"，不回答"卡了几次"。
 - **`context.tally` 的滚动窗口不是这一段的次数**。`detected` 是检测到，`kept` 是保存的现场（受容量限制），`lost` 是丢失；三者不能互相替代。
 - **`coalesced` 不是卡顿次数**。它数的是同一串触发里被并掉的触发数（密度）；把 `detected` 和它相加会把一次停顿记成十几次。
-- **`context.recorder` 是记录器自己的开销**，不是页面开销；`samples = 0` 表示还没采到，不是 0 成本。
+- **`evidence.recorder` 是记录器自己的开销**，不是页面开销；`samples = 0` 表示还没采到，不是 0 成本。
 - **`summary.md` 的假设不是判决**。每条假设都自带限制；没有额外证据时，不要替它下"根因"。
 
 ## 4. 三步诊断流程
@@ -368,7 +373,7 @@ unobserved: [ { id, reason } ]
 | `summary.worstFrameJs = "none"` | "一定是浏览器节流" | 只有 `suspectedThrottle: true` 且前后帧健康才更像节流；否则可能是合成 / GPU 等未观测层，标"未归因" |
 | `summary.md` 写了"最可能的假设" | "已经定位根因" | 它是候选，每条都带限制；根因需要额外证据，包里没有 |
 | `baseline` 只有几十帧 / 跨了很久 | "比平时慢 ×N" | 薄基线或跨挂起的基线，倍数不可信；看绝对值，或等更长的基线 |
-| `context.recorder` 有 p99 | "页面开销" | 记录器自己的 rAF 回调开销；`samples = 0` 是"还没采到"，不是 0 成本 |
+| `evidence.recorder` 有 p99 | "页面开销" | 记录器自己的 rAF 回调开销；`samples = 0` 是"还没采到"，不是 0 成本 |
 | `context.tally` 的数字 | "这一段的次数" | 导出时刻的滚动窗口，不是事故窗口；窗口看 `incident.summary`，范围看 `windowMs` |
 
 ## 7. 最小读取示例
@@ -404,14 +409,14 @@ unzip -p "$PACK" incident.json \
     }'
 
 # 3. 缺口：这份包缺什么
-unzip -p "$PACK" incident.json | jq '.context.missing'
+unzip -p "$PACK" incident.json | jq '.context.missing'   # schema 4: [{code, category, detail}]
 ```
 
 输出骨架（值省略；每次都要从包里读，不要照抄示例）：
 
 ```text
 {
-  "schemaVersion": <n>,        // 本技能按 2 写；文件里更高就先说明版本差异
+  "schemaVersion": <n>,        // 本技能按 3 写；文件里更高就先说明版本差异
   "complete": true | false | null,
   "captureTier": "watch" | "deep",
   "incident": { "id": "i…", "cause": "frame | loaf | manual", "severity": <ms>, "at": "<ISO>" },

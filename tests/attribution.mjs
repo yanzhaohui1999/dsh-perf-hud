@@ -12,6 +12,7 @@
  * sourcemap 分段解析(见 tests/logic.mjs 的 sectionOwner 用例)。
  */
 import { readFileSync } from 'node:fs';
+import { stateChunk } from './state-chunk.mjs';
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 // 归因 URL 解析已搬进 client.model.js 分片:抽实现要抽分片那份(主文件里只剩包装)。
@@ -50,7 +51,7 @@ const chunk = [
 	// state 里用到视图模型的两条窗口常量 —— 排在 state 之前(否则 TDZ)
 	line('const TALLY_TREND_SHORT_MS = '),
 	line('const TALLY_TREND_LONG_MS = '),
-	`${extract(source, 'const state = {')};`,
+	`const createState = (${stateChunk.createState.toString()}); const state = createState({ TALLY_TREND_SHORT_MS });`,
 	extract(lib('function isCore('), 'function isCore('),
 	extract(lib('function ownerOfUrl('), 'function ownerOfUrl('),
 	'const bundleMaps = new Map();',

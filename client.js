@@ -1,16 +1,22 @@
 /**
  * dsh-perf-hud — 浏览器端性能 HUD(纯客户端)。
  *
- * 浏览器半由七个文件组成(DSH 的包内分片,零构建):
- *   client.js        采集 / 归因 / 守夜捕获 / 宿主探针 / apply(+ 模型层同步包装)
- *   client.model.js  证据链 / 能力矩阵 / 可能原因 / 诊断包 / 视图模型(159 个函数)
- *   client.watch.js  守夜层:observer 回调 / 事故组装 / 落盘
- *   client.i18n.js   中英词典(纯数据,键数见 tests/logic.mjs 的断言)
- *   client.ui.js     渲染层(四视图 + 各 block)
- *   client.pack.js   zip(store 模式)
- *   client.tools.js  隔离实验(首次调用才加载)
+ * 浏览器半由主文件 + 10 个包内分片组成(DSH 的包内分片,零构建):
+ *   client.js              采集 / 归因 / 守夜捕获 / 宿主探针 / apply(+ 同步包装)
+ *   client.state.js        状态四片单一真源(最先装载)
+ *   client.state-machine.js 宿主 CPU / 武装 / 后台 / 打开耗时纯状态机(第二装载)
+ *   client.probe.js        DOM 写入 / 调度点 / React fiber 插桩与还原
+ *   client.host.js         宿主事件循环 / 链路 / CPU / 武装 / 后台采样
+ *   client.model.js        证据链 / 能力矩阵 / 可能原因 / 诊断包 / 视图模型(159 个函数)
+ *   client.watch.js        守夜层:observer 回调 / 事故组装 / 落盘
+ *   client.i18n.js         中英词典(纯数据,键数见 tests/logic.mjs 的断言)
+ *   client.ui.js           渲染层(四视图 + 各 block)
+ *   client.pack.js         zip(store 模式)
+ *   client.tools.js        隔离实验(首次调用才加载)
  * 分片用 require.async 装载、factory(require) 注册;依赖一律显式传入
- * (createModel / createUi / createToolsApi),不做反向 import。
+ * (createState / createStateMachines / createProbe / createHost / createModel /
+ * createWatch / createUi / createToolsApi),不做反向 import。
+ * 装载顺序:先 state → state-machine(构造时快照),再并行其余分片。
  *
  * Host 侧(index.js)是可选的:它只提供 perf_hooks 事件循环采样与一个
  * /api/dsh-perf-hud/host 路由(事件循环读数、session/event 到达延迟、bundle
@@ -384,535 +390,441 @@ window.__ModuleLoader__.load({
 		// 只留最近 MUT_WINDOW_MS 内被改动过的节点引用(childList+subtree;属性变更太吵,
 		// 而且对"谁在渲染"没有额外信息)。longtask 到来时用这些节点当入口,顺着
 		// __reactFiber$ 往 return 方向走,取最近的具名函数组件。
-		const changedNodes = [];
-		let domWatch = null;
-		// 最近 2 秒被采样到的写入者(owner + 组件):React 提交阶段栈里没有插件帧时,
-		// 组件名是唯一线索,长任务归属靠它做第二条腿。
-		const recentWrites = [];
-		const RECENT_WRITES_MAX = 96;
-
-		function trimChangedNodes(now) {
-			while (changedNodes.length > 0 && now - changedNodes[0].at > MUT_WINDOW_MS) changedNodes.shift();
-			if (changedNodes.length > 4000) changedNodes.splice(0, changedNodes.length - 4000);
-		}
-
-		function startDomWatch() {
-			if (domWatch !== null || typeof W.MutationObserver !== 'function') return;
-			const observer = new W.MutationObserver((records) => {
-				const now = performance.now();
-				for (const record of records) changedNodes.push({ node: record.target, at: now });
-				trimChangedNodes(now);
-			});
-			observer.observe(document.documentElement, { childList: true, subtree: true });
-			domWatch = observer;
-		}
-
-		function stopDomWatch() {
-			if (domWatch !== null) {
-				domWatch.disconnect();
-				domWatch = null;
-			}
-			changedNodes.length = 0;
-		}
-
-		/** 找一个节点上的 React fiber(键名带随机后缀,只能前缀匹配)。 */
-		function fiberOf(node) {
-			if (node === null || typeof node !== 'object') return null;
-			let keys;
-			try { keys = Object.keys(node); } catch (error) { return null; }
-			for (const key of keys) {
-				if (key.startsWith('__reactFiber$') || key.startsWith('__reactInternalInstance$')) return node[key];
-			}
-			return null;
-		}
-
-		/** 沿 fiber.return 上溯,取最近的具名函数组件(最深 = 离节点最近)。 */
-		function componentOf(node) {
-			let fiber;
-			try { fiber = fiberOf(node); } catch (error) { return null; }
-			let depth = 0;
-			for (let current = fiber; current !== null && current !== undefined && depth < 64; current = current.return, depth += 1) {
-				const type = current.type ?? current.elementType;
-				if (typeof type !== 'function') continue;
-				// 错误边界不是"谁在渲染":它有 componentDidCatch / getDerivedStateFromError,
-				// 而且常常就套在真正的渲染组件外面(实测自测结果报成 HudBoundary 就是它挡的)。
-				if (type.prototype !== undefined
-					&& (typeof type.prototype.componentDidCatch === 'function' || typeof type.getDerivedStateFromError === 'function')) continue;
-				const name = usableComponentName(type);
-				if (name === null) continue;
-				return name;
-			}
-			return null;
-		}
-
-		/**
-		 * 从被改动节点**往子树里**找名字 —— 补"整棵子树一次性挂载"这一个空档。
-		 *
-		 * 实测场景:切到 dsh-context 的「上下文」视图时,React 把新视图整棵挂进宿主容器,
-		 * 观察器只看到"容器变了",往祖先方向找只能得到宿主容器(DefaultConversationViews)。
-		 * 真正的插件组件在子树里 —— 优先看 **alternate === null** 的孩子(React 用这个标记
-		 * "这一次新挂载的子树"),没有就退化为有界广度优先。
-		 */
-		function descendantComponentOf(node) {
-			const fiber = fiberOf(node);
-			if (fiber === null) return null;
-			const fresh = [];
-			const all = [];
-			for (let child = fiber.child; child !== null && child !== undefined; child = child.sibling) {
-				all.push(child);
-				if (child.alternate === null || child.alternate === undefined) fresh.push(child);
-			}
-			const roots = fresh.length > 0 ? fresh : all;
-			const queue = roots.slice();
-			let visited = 0;
-			while (queue.length > 0 && visited < DESCEND_MAX) {
-				const current = queue.shift();
-				if (current === null || current === undefined) continue;
-				visited += 1;
-				const name = usableComponentName(current.type ?? current.elementType);
-				if (name !== null) return name;
-				if (current.child !== null && current.child !== undefined) queue.push(current.child);
-				if (current.sibling !== null && current.sibling !== undefined) queue.push(current.sibling);
-			}
-			return null;
-		}
-
-		/** 被改动节点的子树里的组件名(入口扫描有上界,理由同 fiberOwner)。 */
-		function subtreeOwner() {
-			const now = performance.now();
-			trimChangedNodes(now);
-			let scanned = 0;
-			for (let i = changedNodes.length - 1; i >= 0 && scanned < 8; i -= 1, scanned += 1) {
-				const name = descendantComponentOf(changedNodes[i].node);
-				if (name !== null) return name;
-			}
-			return null;
-		}
-
-		/** 最近 2 秒被改动过的节点里,能给出组件名的那个(相当于"这次渲染是谁"). */
-		const FIBER_SCAN_MAX = 64;   // 每次 longtask 最多试 64 个入口:够用,且不会变成新的长任务
-		const DESCEND_MAX = 200;     // 往子树里找时最多访问 200 个 fiber
-		/** 名字是否够格当归属:具名函数组件、非 React 内建、非宿主外壳、非压缩名。 */
-		function usableComponentName(type) {
-			if (typeof type !== 'function') return null;
-			const name = type.displayName ?? type.name;
-			if (typeof name !== 'string' || name === '' || REACT_INTERNAL.has(name) || looksLikeInfrastructure(name)) return null;
-			if (/^[A-Za-z]{1,2}\d{0,3}$/.test(name)) return null;
-			// 打包器生成的 `$` 开头名字对读的人零信息,一律挡掉(实测生产构建里 `$c` / `$w`
-			// 会混进"独立包名/组件名"的读数,而且看着像真名字,比匿名更误导)。
-			// 括号形态 `(Name)` **不在这里处理**:它是 DOM 写入表那个"组件兜底桶"的显示标记,
-			// 由渲染层加上去,不会作为 type 回到这个函数(这个函数的入参只有 React 的 type)。
-			// ⚠️ 曾经写过"括号名更早被 looksLikeInfrastructure 挡掉" —— **那是错的**:
-			// `looksLikeInfrastructure('(ChatView)')` 实测为 false(两条正则都不匹配它)。
-			if (name.startsWith('$')) return null;
-			return name;
-		}
-
-		function fiberOwner() {
-			const now = performance.now();
-			trimChangedNodes(now);
-			let scanned = 0;
-			for (let i = changedNodes.length - 1; i >= 0 && scanned < FIBER_SCAN_MAX; i -= 1, scanned += 1) {
-				const name = componentOf(changedNodes[i].node);
-				if (name !== null) return name;
-			}
-			return null;
-		}
-
+		function trimChangedNodes(...args) { return probe().trimChangedNodes(...args); }
+		function startDomWatch(...args) { return probe().startDomWatch(...args); }
+		function stopDomWatch(...args) { return probe().stopDomWatch(...args); }
+		function fiberOf(...args) { return probe().fiberOf(...args); }
+		function componentOf(...args) { return probe().componentOf(...args); }
+		function descendantComponentOf(...args) { return probe().descendantComponentOf(...args); }
+		function subtreeOwner(...args) { return probe().subtreeOwner(...args); }
+		function usableComponentName(...args) { return probe().usableComponentName(...args); }
 		// ───────────────────────────────── 状态 ─────────────────────────────────
-		const state = {
-			// ── ui:面板自己的视图 / 位置 / 折叠 / 预览 / 回执 ──
-			ui: {
-				collapsed: false,
-				// 「设置」是从哪一屏进去的(2026-10-24):← 回到来源,而不是永远回主界面。
-				// 只活在本次会话里 —— 不落盘,刷新之后从设置页返回仍然回主界面。
-				settingsBack: 'main',
-				// 「卡顿详情」是从哪一屏进去的(2026-10-24):← 回到来源。今天唯一的入口在主界面,
-				// 但记的是**来源屏本身**而不是写死 main —— 以后加第二个入口不用再改返回逻辑。
-				incidentBack: 'main',
-				root: null,              // HUD 根元素:DOM 统计里排除它
-				pos: null,               // 左下角 `{ left, bottom }` 或右下角 `{ right, bottom }`;null = 默认位置
-				errors: [],              // 面板自己捕获的渲染错误(导出件里能读到)
-				// 分组折叠:常显只有"现在顺不顺 + 谁的锅",过程/取证/工具默认收起(头部带摘要)
-				groups: { detail: false, cross: false, dom: false, host: false, tools: false, tech: false },
-				stress: null,            // 最近一次自测 { at, nodes, burnMs, sync, flush, rendered, commitMs, writes0, result, text }
-				stressBurn: 0,           // 自测渲染时显式燃烧的毫秒数
-				captureReceipt: null,    // 面板「标记刚才」的回执:capture() 的返回值(不靠猜)
-				causeOpen: false,          // 主界面「为什么这样判断?」的展开态(一次性,不落盘)
-				packPreview: null,         // 分享前预览(构建一次存着,别每次渲染都重新序列化)
-				packPreviewId: null,
-				packPreviewOptions: null,
-				// 视图模型(方案 1:整屏切换)。落盘只存"在看哪个视图",不存任何读数。
-				view: 'main',           // main / incident / dev / settings
-				devTab: 'frames',       // 开发者详情的标签页(frames / dom / host / tools / raw)
-				trendMs: TALLY_TREND_SHORT_MS,   // 主界面「最近趋势」的窗口
-				requestRender: null,     // 面板挂载时注册:用户动作要立刻重渲染,不能等 0.5 秒的定时器
-				toggleHud: null,         // 面板挂载时注册:快捷键调用同一个 toggle(与点标题栏按钮同一条路)
-				displayKey: '',          // 面板显示值的指纹:没变就跳过这次 tick 的渲染
-				copyNote: null,          // 「复制摘要」的结果:成功/失败**原文**都照实显示,失败不许假装成功
-				pickNote: null,          // 「看这一帧」定位不到时的那句如实说明(否则按钮点了像没反应)
-				marks: [],
-			},
-			// ── render:渲染器侧采集(帧 / longtask / 回调 / DOM / 堆 / 自身开销 / 档位 / 取数代际) ──
-			render: {
-				on: false,
-				want: true,
-				since: Date.now(),
-				fps: 0,
-				windowStart: 0,
-				windowFrames: 0,
-				lastFrameAt: 0,
-				worstFrameMs: 0,
-				frameWorst: 0,
-				busyMs: 0,              // 当前帧间隔内,插桩回调花掉的时间
-				attributedMs: 0,        // 当前 1 秒窗口内,插桩回调总耗时
-				attributedPerSec: 0,
-				unattrSum: 0,           // 帧间隔里没被插桩解释掉的部分(样式/绘制/vsync 等待)
-				unattrCount: 0,
-				unattrWorst: 0,
-				unattrAvg: 0,
-				unattrPeak: 0,
-				fpsLoop: 0,
-				sampleTimer: 0,
-				domTimer: 0,
-				flushTimer: 0,
-				historyTimer: 0,     // 30 天聚合的独立 5 秒定时器(与 60 秒 ring flush 分开)
-				stressNodes: 0,
-				ltObserver: null,
-				longTasks: [],           // { t, at, ms, owner, seq }
-				ltTotal: 0,              // 观察到的 longtask 条数
-				ltSeq: 0,                // longtask 序号(窗口完整性:seq 断档 = 环挤掉了记录)
-				ltDropped: 0,            // 被 200 条上限挤掉的 longtask 总数
-				ltNames: new Map(),      // 归属名字的累计计数(与 ltTotal 同窗口,不受 200 条明细上限影响)
-				ltLegs: { fiber: 0, subtree: 0, dom: 0, owner: 0, none: 0 },   // 四条腿的累计命中数
-				ltBlamed: 0,             // 其中成功指认出"谁干的"的条数
-				ltThisSecond: 0,
-				ltPerSec: 0,             // 上一秒的 longtask 条数(写进每秒采样)
-				plugins: new Map(),      // id -> { count, ms, cps, msps, cpsPeak, ... }
-				stack: [],               // 正在执行的回调 { owner, from, to }
-				recent: [],              // 最近完成的回调,给 longtask 找元凶
-				dom: { total: 0, series: [] },
-				targets: new Map(),      // 容器 id -> { nodes, series }
-				domWrites: new Map(),    // 插件 id -> { count(采样估算), ops }
-				mutations: 0,            // DOM 写入总次数(精确)
-				mutSeq: 0,
-				heap: null,              // usedJSHeapSize,仅 Chrome 有
-				heapSeries: [],
-				lastTick: 0,
-				// A 精确归因
-				precise: false,
-				deep: false,           // 深录:装插桩 + 精确归因;默认关(守夜/现场都不装)
-				// 武装窗口(方向 4 + 方向 2 的按需版):只在这段里强制走深录档 + 让宿主分段采 profile。
-				// phase = idle / armed / ended;**不落盘** —— 刷新页面必须回到默认档(不想让一次
-				// 武装变成"刷新之后还开着插桩")。host 是宿主那一侧的回执,照实写,不假装成功。
-				armed: {
-					phase: 'idle',
-					windowSeconds: 0,      // 还没武装过;真正的窗口长度由 armedPlanStart 按常量写
-					startedAt: 0,          // 墙钟 ms;0 = 这个页面从没武装过
-					endsAt: 0,
-					endedAt: 0,
-					reason: '',            // timeout / manual / disabled / deep-off
-					wasDeep: false,        // 武装前的档位:结束时要回到这里,而不是一律关掉
-					wasPrecise: false,
-					timer: 0,              // 倒计时 / deadline 检查
-					deadline: 0,           // 一次性超时兜底(定时器被节流时 rAF 那条路接管)
-					syncTimer: 0,          // 取回宿主已完成段
-					captured: 0,           // 窗口内结算的事故数(照实计数,不是估算)
-					restored: 0,           // 还原过几次(正常结束 / 取消 / 关 HUD 都算一次)
-					hostReceipt: {
-						phase: 'idle',     // idle / starting / active / stopping / stopped / failed
-						active: false,
-						segments: 0,       // 宿主已完成的段数(宿主口径)
-						kept: 0,
-						windowSeconds: 0,
-						segmentSeconds: 0,
-						error: '',
-						stopReason: '',
-					},
-				},
-				// 后台宿主采样(方向 2,默认关)的**开关**:落 localStorage(`LS_AMBIENT`),不进 profile。
-				// 打开之后宿主按自己的低占空比滚动采段;事故出包时取与窗口重叠的那段填 `incident.timeline[]`。
-				ambient: false,
-				selfRing: [],          // 最近 SELF_RING 次自身 rAF 回调耗时(A1 自证开销)
-				selfAt: 0,
-				selfCount: 0,
-				selfMax: 0,
-				// 采集分相自计时:frame 之外,每秒 / 每 N 秒的定时器回调也计入 ——
-				// 否则「落盘 + 全 DOM 遍历」花了多少时间,自计时里永远看不见。
-				selfPhases: {
-					sampleTick: { ring: [], at: 0, count: 0, max: 0 },
-					sampleDom: { ring: [], at: 0, count: 0, max: 0 },
-					flush: { ring: [], at: 0, count: 0, max: 0 },
-				},
-				bundleKeys: new Set(),   // 见过的多包 URL
-				mapCache: { evicted: 0, failed: 0 },   // map 缓存淘汰 / 写失败计数(只进导出件)
-				epoch: 0,                // 每个采集代递增:异步结果跨代一律丢弃(见 fetchTextWithin)
-				abort: null,             // 当前采集代的 AbortController;stop() 时 abort
-				// 现场「打开 / 切换会话」耗时(方向 3)。ring 只留最近 OPEN_RING_MAX 次;
-				// pending / observer / raf / timer / poll 都是**一次等待**的运行时引用 ——
-				// 取消路径必须把它们清干净(多次点击不许叠出多个 observer)。
-				openCost: {
-					ring: [],            // { ms, chars, warm, at } —— 正文只读字符数,不读内容
-					pending: null,       // 正在等的那一次:sessionId / row / content / t0 / chars / warm
-					observer: null,      // 只在等待期间挂着:documentElement 的变更(结算 / 取消就 disconnect)
-					raf: 0,              // 合并检查:一次 DOM 变更风暴每帧只算一次
-					timer: 0,            // OPEN_TIMEOUT_MS 超时兜底
-					poll: 0,             // 没有 MutationObserver 时的兜底节拍
-					listening: false,    // capture click 监听是否已挂上
-					seq: 0,              // 等待序号(调试:控制台能看到这是第几次)
-					completed: 0,        // 结算成样本的次数
-					canceled: 0,         // 有等待但没结算的次数(超时 / 切走 / 关 HUD)
-					canceledLast: '',    // 最近一次取消原因:timeout / superseded / stopped
-					last: null,          // 最近一次样本(与 ring 末尾同一份)
-				},
-			},
-			// ── watch:守夜层 + 场景标签 + 捕获计数 ──
-			watch: {
-				on: false,
-				loaf: [],                // 最近的 LoAF 摘要(时间升序)
-				loafSeq: 0,              // LoAF 序号(窗口完整性:seq 断档 = 环挤掉了记录)
-				loafDropped: 0,          // 被 WATCH_LOAF_MAX 挤掉的 LoAF 总数
-				loafObserver: null,
-				pickT: null,             // 用户用 ◀ ▶ 选中的那一帧的 t(null = 自动跟着最差那条)
-				// ── 诊断上下文(本次改版的核心)──
-				// 取证明细只服务**一个**上下文:`live` = 实时帧环里的当前帧,`incident` = 选中事故
-				// 里的某一条**历史帧**。两个上下文的数据源不同(实时帧环 vs 事故包的 frames/loaf),
-				// 所以由这一个字段决定下面所有读数来自哪里 —— 不允许"上面是历史事故、下面是实时帧"。
-				mode: 'live',
-				// 历史事故里选中的那一帧的 t(存 t 不存下标:同一份事故包的位置才是稳定的)。
-				// null = 自动跟着这条事故里最差的那一帧。
-				frameT: null,
-				// 「只看异常」:历史帧导航的**过滤器**,不是第二对箭头 —— 开着时 ◀ ▶ 只落在
-				// 帧间隔 ≥ 守夜触发线的帧上。以前是四个按钮(上一帧/下一帧/上一异常帧/下一异常帧),
-				// 两对箭头做同一件事、只是步长不同,读的人先要弄清"异常帧"是什么才敢按。
-				onlyBad: false,
-				// 用户在事故清单里**选中**的事故 id(null = 自动,跟 scope 指定的那条)。
-				// 「最差事件」块 / 工具箱清单 / 取证明细的翻帧共享这一个上下文 —— 否则三处各说各的。
-				// 存 id 不存下标:新事故进来会按严重度重排,下标会悄悄指到另一条事故上。
-				selId: null,
-				// 「自动」跟哪一条:worst = 严重度最差(默认,事后回看的重点)、latest = 时刻最新
-				// (刚卡的那一下在哪)。单独一个状态位而不是让 selId 兼管 —— 用户点过具体某条之后
-				// 再切 scope,应该以 scope 为准,不能两个人抢同一个字段。
-				scope: 'worst',
-				loafState: 'not-started',   // not-started / on / stopped / unsupported:… / error:…
-				incidents: [],           // 最差 N 次(severity 降序,取用按索引 0 最差)
-				pending: null,           // 正在等后摇的那一次
-				pendingTimer: 0,
-				seq: 0,
-				captured: 0,             // 一共捕获过几次
-				coalesced: 0,            // 被并进 pending 的触发次数(同一串卡顿算一次)
-				dropped: 0,              // 抓到了、但没比已留存的更差,于是丢掉的次数
-				trimmedByBytes: 0,       // 因为超过 WATCH_PERSIST_MAX_BYTES 被裁掉的条数(内存与落盘保持一致)
-				deduped: 0,              // 同一个 id 被存过多次时,读回时去掉的条数
-				restored: 0,             // 这次启动从落盘里读回了几条
-				// A4:交互延迟(event / element timing)。只进导出件,面板不显示
-				eventObserver: null,
-				eventState: 'not-started',   // not-started / on / stopped / unsupported:… / error:…
-				eventSupported: [],          // 浏览器实际支持的 entryType(照实记,不假设)
-				interactions: [],            // 最近的交互计时(升序)
-				eventCount: 0,
-				elementCount: 0,
-				persistError: null,      // 落盘失败的原因(失败就照实说,不假装存下来了)
-				coveredUntil: 0,         // 最近一份事故窗口的结束时刻(perf ms):这段不再另立事故
-				// B fiber
-				idleBaseline: null,
-				streaming: false,
-				idleSince: 0,
-				baselineAt: 0,
-				baselineRunning: false,
-				baselineMs: null,        // 覆盖空闲基线窗口长度(默认 BASELINE_MS),自测用
-				// 捕获计数:与"留存了几份详细现场"分开的轻量时间桶(见 §捕获计数)。
-				// minute / day 的桶都是 TALLY_FIELDS 那个 6 元数组。
-				tally: {
-					minute: new Map(),       // 分钟下标(floor(epochMs/60000))-> 6 元数组
-					day: new Map(),          // 'YYYY-MM-DD'(本地日期)-> 6 元数组
-					expiredBuckets: 0,       // 超出 24h 被丢掉的分钟桶数(照实记,不静默)
-					expiredDays: 0,          // 超出 30 天被丢掉的日汇总数
-					prunedMinute: -1,        // 上次裁剪到了哪一分钟(免得每帧都扫 1440 个桶)
-					loadError: null,         // 读回落盘计数失败的原因(照实记)
-					savedAt: 0,
-					dirty: false,
-					timer: 0,                // 合并落盘的定时器:一次卡顿里 coalesced 会连加很多次
-				},
-				// 30 天趋势:每天一条定长数组(布局见 HISTORY_FIELDS),不存原始帧。
-				// 它是**另一个 localStorage 键**,不占事故留存那 3MB(见 LS_HISTORY)。
-				history: {
-					day: new Map(),          // 'YYYY-MM-DD'(本地日期)-> 定长数组
-					expiredDays: 0,          // 超出 30 个日历日被丢掉的日聚合数(照实记)
-					prunedDay: '',           // 上次按哪一天裁剪(同一天不重复扫)
-					loadError: null,         // 读回落盘聚合失败的原因(照实记)
-					savedAt: 0,
-					dirty: false,
-				},
-			},
-			// ── host:宿主与链路 ──
-			host: {
-				linkTimer: 0,
-				loadTimer: 0,
-				linkText: '',
-				// D 宿主/链路
-				snapshot: null,
-				hostAt: 0,
-				hostError: null,
-				hostEvents: null,        // 宿主 session/event 派发计时回执 {installed, reason, stats}
-				hostWatchAsked: false,
-				hostWatchOff: false,
-				// 宿主进程 CPU 采样(按需,单飞)。这里是**最近一次尝试**的状态 + 最近一次成功的采样:
-				// phase = idle | running | done | failed;失败时不丢上一次采到的 profile(证据不因一次失败消失)。
-				// ⚠️ 它是宿主进程(Node)的采样,不是页面开销 —— 两者的口径在事故包的 howToRead 里写明。
-				hostCpuProfile: {
-					phase: 'idle',
-					seconds: 0,           // 这次请求的时长(秒,已夹到 [0.1, 30])
-					requestedAt: 0,       // 发起时刻(墙钟 ms)
-					finishedAt: 0,        // 最近一次结束(成功或失败)的时刻
-					meta: null,           // 宿主回的元信息(节点 / 采样 / 字节 / pid / node 版本)
-					profile: null,        // 原始标准 .cpuprofile(只在内存里;导出件带汇总,原始文件单独下载)
-					error: '',            // 最近一次失败时宿主回来的**错误原文**(成功时清空)
-					collections: 0,       // 宿主累计采到过几次(宿主口径,不是本页面的次数)
-				},
-				// 武装窗口取回的宿主 profile 段(增量、只在内存里):每一段是 { index, meta, profile },
-				// 出包时按事故窗口挑重叠的段填 `incident.timeline[]`。新开一次武装 = 清空(上一轮
-				// 的段属于另一个窗口,不该混进来)。
-				armedProfiles: [],
-				// 后台采样(方向 2)的宿主回执 + 取回的段。`ambient` 是**最近一次回执**(开关 / 间隔 /
-				// 上次采到段的时间 / 累计段数),`ambientProfiles` 是内存里的段环(只留最近 keep 段,
-				// 出包时按事故窗口挑重叠的那段)。两者都只在内存里 —— 刷新后重新从宿主取。
-				ambient: null,
-				ambientProfiles: [],
-				link: [],                // { t, kind, rtt, kbps?, error? }
-				loadState: 'pending',    // pending | ok | failed:吞吐那一格现在是哪种状态
-				loadKbps: null,          // 吞吐数值(KiB/s,1024 进制),显示时 >=1024 折成 MiB/s
-				linkAt: 0,
-				loadAt: 0,
-			},
-		};
+		// 状态四片的单一真源在 client.state.js;apply() 里先装载再 restore()/start()。
+		let state = null;
+		// apply() 的装载链:PerfHudGate 必须等它(含 restore())跑完再渲染,
+		// 否则会先按默认折叠态渲染一帧,甚至在 state/translate 没到位时构造 services()。
+		let bootPromise = Promise.resolve();
+		function loadState() {
+			if (state !== null) return Promise.resolve(state);
+			return require.async('./client.state.js').then((module) => {
+				state = module.createState({ TALLY_TREND_SHORT_MS });
+				return state;
+			}, (error) => {
+				console.error('perf-hud: client.state.js 加载失败', error);
+				throw error;
+			});
+		}
+		/** 武装窗口到点判据(frame() 每帧调用):真实现在 client.state-machine.js。 */
+		function armedTickDue(...args) { return machines().armedTickDue(...args); }
+		// 纯状态机(宿主 profile / 武装 / 后台 / 打开耗时)在 client.state-machine.js 分片里,
+		// 常量由这里单一持有并注入;主文件保留同名同步包装,和 model/watch 的约定一致。
+		let machinesApi = null;
+		function machines() {
+			if (machinesApi === null) throw new Error('perf-hud: client.state-machine.js 还没加载完');
+			return machinesApi;
+		}
+		function loadMachines() {
+			if (machinesApi !== null) return Promise.resolve(machinesApi);
+			return require.async('./client.state-machine.js').then((module) => {
+				machinesApi = module.createStateMachines({
+					HOST_PROFILE_SECONDS, HOST_PROFILE_MIN_SECONDS, HOST_PROFILE_MAX_SECONDS,
+					ARMED_WINDOW_SECONDS, ARMED_SEGMENT_SECONDS, ARMED_MIN_WINDOW, ARMED_MAX_WINDOW,
+					ARMED_MIN_SEGMENT, ARMED_MAX_SEGMENT, SESSION_ROW_PREFIX, OPEN_ROW_SELECTOR,
+					OPEN_CONTENT_SELECTOR, OPEN_MIN_CHARS, OPEN_TIMEOUT_MS, OPEN_RING_MAX,
+					round1, percentile,
+				});
+				return machinesApi;
+			}, (error) => {
+				console.error('perf-hud: client.state-machine.js 加载失败', error);
+				throw error;
+			});
+		}
+		// 探针与归因(调度点 / DOM 写入 / React fiber)在 client.probe.js 分片里;
+		// 常开守夜档不装插桩,applyProbeState() 只在深录档装、且按原生引用原样还原。
+		let probeApi = null;
+		function probe() {
+			if (probeApi === null) throw new Error('perf-hud: client.probe.js 还没加载完');
+			return probeApi;
+		}
+		function loadProbe() {
+			if (probeApi !== null) return Promise.resolve(probeApi);
+			return require.async('./client.probe.js').then((module) => {
+				probeApi = module.createProbe({
+					W, PKG, state, natives, MUT_WINDOW_MS, MUT_SAMPLE, RECENT_MAX,
+					REACT_INTERNAL, looksLikeInfrastructure, ownerFromStack,
+				});
+				return probeApi;
+			}, (error) => {
+				console.error('perf-hud: client.probe.js 加载失败', error);
+				throw error;
+			});
+		}
+		// 宿主事件循环 / 链路 / CPU 采样 / 武装 / 后台采样在 client.host.js 分片里;
+		// 它只经 hostOp 与本机 /api/dsh-perf-hud/host 通信,拿不到宿主时照实写原因。
+		let remoteFace = null;
+		let hostApi = null;
+		function host() {
+			if (hostApi === null) throw new Error('perf-hud: client.host.js 还没加载完');
+			return hostApi;
+		}
+		function loadHost() {
+			if (hostApi !== null) return Promise.resolve(hostApi);
+			return require.async('./client.host.js').then((module) => {
+				hostApi = module.createHost({
+					state, natives, round1, percentile, clock, translate, bump,
+					markDirty: () => { dirty = true; }, markResolved, primeBundleMaps,
+					setDeep, stop, applyProbeState, fetchJsonWithin, fetchFailureText, isAbortError,
+					machines: machinesApi,
+					HOST_ROUTE, FETCH_TIMEOUT_MS, HOST_STALE_MS, LOAD_BYTES,
+					RTT_INTERVAL_MS, LOAD_INTERVAL_MS, HOST_PROFILE_POLL_MS, HOST_PROFILE_POLL_GRACE_MS,
+					ARMED_SEGMENTS_MAX, ARMED_SEGMENT_SECONDS, ARMED_SYNC_MS, ARMED_TICK_MS, ARMED_WAKE_MS,
+					AMBIENT_KEEP_FALLBACK, LS_AMBIENT, PKG,
+				});
+				hostApi.setRemoteFace(remoteFace);
+				return hostApi;
+			}, (error) => {
+				console.error('perf-hud: client.host.js 加载失败', error);
+				throw error;
+			});
+		}
+		/** nearest-rank 分位:输入必须已升序。p50 不能用 values[floor(n*0.5)] 近似,那样 4 个样本会取到第 3 个。 */
+		function percentile(sorted, p) {
+			if (sorted.length === 0) return null;
+			const rank = Math.ceil((p / 100) * sorted.length) - 1;
+			return sorted[Math.min(Math.max(rank, 0), sorted.length - 1)];
+		}
 		const ring = [];
 		// ───────────────────── 诊断 / 视图模型:在 client.model.js 分片里 ─────────────────────
 		let modelFactory = null;
 		let modelApi = null;
 		let modelPromise = null;
+		// 依赖按职责分成五组服务对象:collect / attribute / host / storage / view。
+		// 三个分片 deps 构造器只从这里取数,不再各自维护一份散装清单;
+		// 分片侧仍按名字解构(兼容 render-smoke 与静态依赖守卫),分组是装配期的唯一真相。
+		let servicesApi = null;
+		function services() {
+			if (servicesApi !== null) return servicesApi;
+			servicesApi = {
+				collect: {
+					BRACKET_MS,
+					EXPERIMENT_IDLE_WAIT_MS,
+					EXPERIMENT_LOAD_BURN_MS,
+					EXPERIMENT_LOAD_PERIOD_MS,
+					FREE_TEXT_KEYS,
+					HOME_PATH,
+					IDLE_GAP_MS,
+					HudBoundary,
+					PACK_SCHEMA_VERSION,
+					PAGE_KEYS,
+					PKG,
+					REFRESH_BUDGET_RATIO,
+					REFRESH_MIN_SAMPLES,
+					SCRIPT_URL_KEYS,
+					SECRET_PARAM,
+					SECRET_PARAM_NAMES,
+					STEP_MS,
+					TARGETS,
+					TIMELINE_MIN_COVERAGE,
+					TIMELINE_SAMPLE_MAX,
+					W,
+					WATCH_DAILY_DAYS,
+					WATCH_EVENT_MAX,
+					WATCH_EVENT_MS,
+					WATCH_FRAMES,
+					WATCH_GAP_MS,
+					WATCH_INCIDENT_MAX,
+					WATCH_KEEP_MAX,
+					WATCH_LOAF_MAX,
+					WATCH_POST_MS,
+					WATCH_PRE_MS,
+					WATCH_REACTION_MS,
+					WATCH_RECENT_MAX,
+					WATCH_SCRIPT_MAX,
+					WATCH_TRIGGER_MS,
+					WIN_HOME_PATH,
+					anyGroupOpen,
+					attrText,
+					barSegments,
+					bumpTally,
+					captureReceiptText,
+					causePlainLead,
+					clipName,
+					clock,
+					collapseAll,
+					copyText,
+					crossSingleText,
+					crossSummary,
+					crossTable,
+					detailContext,
+					detailSummary,
+					diagMode,
+					displayKey,
+					domSummary,
+					domWriteTable,
+					eventEvidenceText,
+					eventValueText,
+					eventVerdictText,
+					eventWindowText,
+					evidenceLocatable,
+					experiment,
+					experimentDelta,
+					frame,
+					frameArcs,
+					frameMixCountText,
+					frameMixNow,
+					frameMixRows,
+					frameRing,
+					group,
+					healthIcon,
+					healthText,
+					healthVerdict,
+					heapRateText,
+					historyCells,
+					historyMetaText,
+					historyReport,
+					historyStrip,
+					historySummary,
+					hitText,
+					hostCpuProfileText,
+					hostCpuProfileTopText,
+					hostSummary,
+					hudDodge,
+					incidentFrameHeadingText,
+					incidentFrameStep,
+					incidentLongTasksAt,
+					incidentSummaryText,
+					incidentVerdict,
+					incidentWallClock,
+					infraVerdict,
+					jsBreakdownText,
+					lastStallSubText,
+					latestIncident,
+					layoutDirty,
+					levelFrame,
+					levelUp,
+					liveFrameHeadingText,
+					loafScripts,
+					longTaskLabel,
+					markResolved,
+					natives,
+					measureWindow,
+					noiseFloor,
+					noteTallySeverity,
+					openCostContext,
+					openCostText,
+					overviewLine1,
+					overviewLine2,
+					overviewTitle,
+					perfOrigin,
+					pickAuto,
+					pickExperimentCandidates,
+					pickList,
+					pickStep,
+					pickedLoaf,
+					pluginTable,
+					provenanceText,
+					push,
+					rate,
+					rateText,
+					recordError,
+					recorderText,
+					renderErrorView,
+					replayCellTitle,
+					replayColumns,
+					replayScope,
+					replaySummaryText,
+					replayX,
+					resetLayout,
+					restTitleText,
+					restValueText,
+					revealIncident,
+					ring,
+					round1,
+					sceneChip,
+					secondsText,
+					selectIncident,
+					selectIncidentFrame,
+					selectedIncident,
+					selfStats,
+					setCauseOpen,
+					setDeep,
+					setDevTab,
+					setEnabled,
+					setIncidentScope,
+					setOnlyBad,
+					setPrecise,
+					setTrendMs,
+					setView,
+					severityColor,
+					severityLevel,
+					significance,
+					severityText,
+					shellSummary,
+					short,
+					showLiveMode,
+					sparkStrip,
+					splitLegend,
+					start,
+					state,
+					stop,
+					strengthText,
+					tallyReport,
+					tallyTitle,
+					tallyWindow,
+					techSummary,
+					toolsSummary,
+					trendRawText,
+					trendSummary,
+					trendText,
+					unattrText,
+					unexplainedFrame,
+					uniqueInteractions,
+					utf8ByteLength,
+					verdictColor,
+					verification,
+					viaLabel,
+					wallClock,
+					watchFlagText,
+					watchPanelText,
+					watchRowText,
+					watchSelectedText,
+					watchStatus,
+					whoRows,
+					windowScopeText,
+					worstLongTask,
+					worstSecondText,
+					writeRows,
+					zipStore,
+				},
+				attribute: {
+					BUNDLE_PREFIX,
+					CAUSE_MAX,
+					CROSS_SUMMARY_NAME_MAX,
+					CROSS_SUMMARY_SRC_MAX,
+					EVIDENCE_MAX,
+					MUT_SAMPLE,
+					PICK_MIN_MS,
+					PLUGIN_URL,
+					TOP_N,
+					blame,
+					blameText,
+					bundleMap,
+					causeCandidates,
+					ensureShellSource,
+					evidenceFooter,
+					evidenceFooterTitle,
+					evidenceGroupLine,
+					evidenceLine,
+					evidenceName,
+					evidencePlace,
+					evidenceScope,
+					evidenceWhereText,
+					evidenceZeroText,
+					exportIncident,
+					exportJson,
+					exportPack,
+					linkRowText,
+					longTaskTally,
+					ownerOfUrl,
+					packPreview,
+					primaryBlame,
+					scriptEvidence,
+					shellSourceOf,
+					suspectLink,
+					worstSecond,
+				},
+				host: {
+					ARMED_WINDOW_SECONDS,
+					FETCH_TIMEOUT_MS,
+					HOST_PROFILE_CHOICES,
+					HOST_PROFILE_RAW_MAX,
+					HOST_PROFILE_TOP,
+					HOST_ROUTE,
+					ambientStatusText,
+					bundleOp,
+					armNow,
+					disarmArmed,
+					downloadHostCpuProfile,
+					hostEventsText,
+					hostFreshness,
+					hostLoopStateText,
+					hostLoopText,
+					linkStats,
+					setAmbient,
+					sleep,
+					startHostCpuProfile,
+				},
+				storage: {
+					HISTORY_DAYS,
+					HISTORY_HEIGHT,
+					HISTORY_MAX_MS,
+					LS_INCIDENTS,
+					LS_MAP,
+					LS_MAP_INDEX,
+					LS_UI,
+					MAP_CACHE_MAX,
+					SCRIPT_LINES_MAX,
+					TALLY_BUCKET_MS,
+					TALLY_MINUTES,
+					TALLY_TREND_LONG_MS,
+					TALLY_TREND_SHORT_MS,
+					WATCH_PERSIST_MAX_BYTES,
+					bundleMaps,
+					bundleMeta,
+					bytesText,
+					clearIncidentsNow,
+					ensureScriptLines,
+					evictMapEntries,
+					flush,
+					incidentTallyCache,
+					saveHudPos,
+					scriptLines,
+					scriptTallyCache,
+					sessionBaselines,
+					storageReport,
+				},
+				view: {
+					HUD_POS_MARGIN,
+					HUD_POS_MIN_ROOM,
+					HUD_POS_PILL_ROOM,
+					MIN_PANEL_WIDTH,
+					MONO_FONT,
+					PANEL_WIDTH,
+					PILL_COMPACT_BELOW,
+					REPLAY_COLS,
+					ROOT_ID,
+					React,
+					S,
+					SPARK_COLORS,
+					SPARK_HEIGHT,
+					SPARK_MAX_MS,
+					SPARK_REPLAY_HEIGHT,
+					SPARK_SECONDS,
+					bump,
+					detailGroupLabel,
+					docLang,
+					fallback,
+					h,
+					hudPosClamp,
+					hudPosMake,
+					hudPosMaxHeight,
+					mb,
+					msPerSecText,
+					panelWidthFor,
+					pillCompact,
+					translate,
+				},
+			};
+			return servicesApi;
+		}
 		function modelDeps() {
 			return {
-				BUNDLE_PREFIX,
-				CAUSE_MAX,
-				CROSS_SUMMARY_NAME_MAX,
-				CROSS_SUMMARY_SRC_MAX,
-				EVIDENCE_MAX,
-				EXPERIMENT_LOAD_BURN_MS,
-				MIN_PANEL_WIDTH,
-				PANEL_WIDTH,
-				PILL_COMPACT_BELOW,
-				EXPERIMENT_LOAD_PERIOD_MS,
-				FETCH_TIMEOUT_MS,
-				FREE_TEXT_KEYS,
-				HOME_PATH,
-				HOST_ROUTE,
-				HOST_PROFILE_RAW_MAX,
-				HOST_PROFILE_TOP,
-				// 拖动后的位置:三个尺寸常量与 PANEL_WIDTH 同一套来源(渲染、恢复、离线断言都从这里算)
-				HUD_POS_MARGIN,
-				HUD_POS_MIN_ROOM,
-				HUD_POS_PILL_ROOM,
-				// 30 天趋势:存储布局在 client.js,渲染只读 historyCells / historyReport
-				HISTORY_DAYS,
-				HISTORY_HEIGHT,
-				HISTORY_MAX_MS,
-				LS_INCIDENTS,
-				LS_MAP,
-				LS_MAP_INDEX,
-				MAP_CACHE_MAX,
-				MUT_SAMPLE,
-				PACK_SCHEMA_VERSION,
-				PAGE_KEYS,
-				PICK_MIN_MS,
-				PKG,
-				PLUGIN_URL,
-				REPLAY_COLS,
-				SCRIPT_LINES_MAX,
-				SCRIPT_URL_KEYS,
-				SECRET_PARAM,
-				SECRET_PARAM_NAMES,
-				SPARK_COLORS,
-				SPARK_HEIGHT,
-				SPARK_MAX_MS,
-				SPARK_SECONDS,
-				TALLY_BUCKET_MS,
-				TALLY_MINUTES,
-				TARGETS,
-				TIMELINE_MIN_COVERAGE,
-				TIMELINE_SAMPLE_MAX,
-				TOP_N,
-				W,
-				WATCH_DAILY_DAYS,
-				WATCH_EVENT_MS,
-				WATCH_GAP_MS,
-				WATCH_INCIDENT_MAX,
-				WATCH_KEEP_MAX,
-				WATCH_PERSIST_MAX_BYTES,
-				WATCH_POST_MS,
-				WATCH_PRE_MS,
-				WATCH_REACTION_MS,
-				WATCH_RECENT_MAX,
-				WATCH_TRIGGER_MS,
-				WIN_HOME_PATH,
-				blame,
-				blameText,
-				bundleMaps,
-				bundleMeta,
-				clipName,
-				clock,
-				docLang,
-				domWriteTable,
-				experiment,
-				fallback,
-				flush,
-				frame,
-				frameRing,
-				h,
-				historyCells,
-				historyReport,
-				hostFreshness,
-				hostLoopText,
-				incidentTallyCache,
-				linkRowText,
-				linkStats,
-				loafScripts,
-				longTaskTally,
-				markResolved,
-				natives,
-				noiseFloor,
-				// 打开 / 切换耗时(方向 3):事故包的 `context.openCost` 由模型层调这个纯函数拼,
-				// 与面板 / 控制台读同一份 ring(口径只有一个来源)
-				openCostContext,
-				perfOrigin,
-				pluginTable,
-				primaryBlame,
-				push,
-				rate,
-				rateText,
-				ring,
-				round1,
-				scriptLines,
-				scriptTallyCache,
-				selectIncidentFrame,
-				selfStats,
-				sessionBaselines,
-				setPrecise,
-				short,
-				start,
-				state,
-				stop,
-				suspectLink,
-				tallyReport,
-				tallyWindow,
+				...services().collect,
+				...services().attribute,
+				...services().host,
+				...services().storage,
+				...services().view,
 				translate: (key) => translate(key),
-				verification,
-				viaLabel,
-				wallClock,
-				watchStatus,
-				worstLongTask,
-				zipStore,
-				utf8ByteLength,
 				resolveStamp: () => resolveSeq,
 			};
 		}
@@ -942,43 +854,11 @@ window.__ModuleLoader__.load({
 		let watchPromise = null;
 		function watchDeps() {
 			return {
-				BUNDLE_PREFIX,
-				LS_INCIDENTS,
-				REFRESH_BUDGET_RATIO,
-				REFRESH_MIN_SAMPLES,
-				W,
-				WATCH_DAILY_DAYS,
-				WATCH_EVENT_MAX,
-				WATCH_EVENT_MS,
-				WATCH_FRAMES,
-				WATCH_GAP_MS,
-				WATCH_INCIDENT_MAX,
-				WATCH_KEEP_MAX,
-				WATCH_LOAF_MAX,
-				WATCH_PERSIST_MAX_BYTES,
-				WATCH_POST_MS,
-				WATCH_PRE_MS,
-				WATCH_REACTION_MS,
-				WATCH_RECENT_MAX,
-				WATCH_SCRIPT_MAX,
-				WATCH_TRIGGER_MS,
-				bumpTally,
-				bundleMap,
-				ensureScriptLines,
-				evictMapEntries,
-				frame,
-				frameRing,
-				natives,
-				noteTallySeverity,
-				ownerOfUrl,
-				push,
-				ring,
-				round1,
-				scriptEvidence,
-				start,
-				state,
-				uniqueInteractions,
-				utf8ByteLength,
+				...services().collect,
+				...services().attribute,
+				...services().host,
+				...services().storage,
+				...services().view,
 			};
 		}
 		function watch() {
@@ -1247,114 +1127,10 @@ window.__ModuleLoader__.load({
 		}
 
 		// ───────────────────────── 插桩:调度点抓栈 + 回调计时 ─────────────────────────
-		/** 把回调包成"记归属 + 记同步耗时"的版本;arguments 原样透传(rAF 的时间戳等)。 */
-		function measure(owner, callback) {
-			return function measured() {
-				const from = performance.now();
-				// to 先等于 from(标记"仍在执行");收尾时补齐。执行中的回调是找元凶的第一手证据。
-				const frame = { owner, from, to: from };
-				state.render.stack.push(frame);
-				try {
-					return callback.apply(this, arguments);
-				} finally {
-					const to = performance.now();
-					frame.to = to;
-					const at = state.render.stack.lastIndexOf(frame);
-					if (at !== -1) state.render.stack.splice(at, 1);
-					let entry = state.render.plugins.get(owner);
-					if (entry === undefined) {
-						entry = { count: 0, ms: 0 };
-						state.render.plugins.set(owner, entry);
-					}
-					entry.count += 1;
-					entry.ms += to - from;
-					state.render.busyMs += to - from;
-					state.render.attributedMs += to - from;
-					state.render.recent.push(frame);
-					if (state.render.recent.length > RECENT_MAX) state.render.recent.shift();
-				}
-			};
-		}
-
-		/** 包一层调度函数:在调度点抓栈,归属到"发起调度"的那个插件。 */
-		function scheduleWrapper(native) {
-			function wrapped(...args) {
-				const callback = args[0];
-				if (state.render.on === false || typeof callback !== 'function') return native(...args);
-				const owner = ownerFromStack(wrapped);
-				// null = 宿主内联/其他运行时;PKG = 本 HUD 自己(不算进自己的面板)。
-				if (owner === null || owner === PKG) return native(...args);
-				args[0] = measure(owner, callback);
-				return native(...args);
-			}
-			return wrapped;
-		}
-
-		const wrappers = {
-			timeout: scheduleWrapper(natives.setTimeout),
-			interval: scheduleWrapper(natives.setInterval),
-			raf: scheduleWrapper(natives.requestAnimationFrame),
-		};
-
-		// ─────────────────── DOM 写入归因:谁在疯狂加节点 ───────────────────
-		// 只包三个真正的"写"入口:appendChild / insertBefore / setAttribute。
-		// 每一次都精确计数;每 MUT_SAMPLE(10)次抓一次栈定归属,命中者按采样步长
-		// 折算 —— 所以面板/JSON 里带 ≈ 的数字是统计估计,不是精确值。
-		const mutNatives = {
-			appendChild: Node.prototype.appendChild,
-			insertBefore: Node.prototype.insertBefore,
-			setAttribute: Element.prototype.setAttribute,
-		};
-
-		function mutationWrapper(native) {
-			function wrapped() {
-				if (state.render.on) {
-					state.render.mutations += 1;
-					state.render.mutSeq = (state.render.mutSeq + 1) % MUT_SAMPLE;
-					if (state.render.mutSeq === 0) {
-						const owner = ownerFromStack(wrapped);
-						// this = 接收新子节点的父节点,它的 fiber 上方最近的具名组件就是"谁在渲染"。
-						const component = componentOf(this);
-						const at = performance.now();
-						if (owner === PKG) {
-							// 本 HUD 自己的写入不记账:否则 PerfHud 会把自己顶成 DOM 写入第一名
-							// (实测真的发生过,面板摘要里出现了 (PerfHud))。
-						} else if (owner !== null) {
-							recentWrites.push({ at, owner, component });
-							if (recentWrites.length > RECENT_WRITES_MAX) recentWrites.shift();
-							let entry = state.render.domWrites.get(owner);
-							if (entry === undefined) {
-								entry = { count: 0, ops: 0, components: new Map() };
-								state.render.domWrites.set(owner, entry);
-							}
-							entry.count += MUT_SAMPLE;
-							entry.ops += 1;
-							if (component !== null) entry.components.set(component, (entry.components.get(component) ?? 0) + MUT_SAMPLE);
-						} else if (component !== null) {
-							// 拿不到插件(宿主内联脚本/React 自己的提交)时,组件名仍然是有效线索。
-							const key = `(${component})`;
-							let entry = state.render.domWrites.get(key);
-							if (entry === undefined) {
-								entry = { count: 0, ops: 0, components: new Map() };
-								state.render.domWrites.set(key, entry);
-							}
-							entry.count += MUT_SAMPLE;
-							entry.ops += 1;
-							entry.components.set(component, (entry.components.get(component) ?? 0) + MUT_SAMPLE);
-						}
-					}
-				}
-				return native.apply(this, arguments);
-			}
-			return wrapped;
-		}
-
-		const mutWrappers = {
-			appendChild: mutationWrapper(mutNatives.appendChild),
-			insertBefore: mutationWrapper(mutNatives.insertBefore),
-			setAttribute: mutationWrapper(mutNatives.setAttribute),
-		};
-
+		function fiberOwner(...args) { return probe().fiberOwner(...args); }
+		function measure(...args) { return probe().measure(...args); }
+		function scheduleWrapper(...args) { return probe().scheduleWrapper(...args); }
+		function mutationWrapper(...args) { return probe().mutationWrapper(...args); }
 		// ───────────── G. 守夜层:帧级环形缓冲 + LoAF(默认常开,不插桩)─────────────
 
 		// 守夜层的实现在 client.watch.js 分片里;下面只留同名同步包装。
@@ -2159,7 +1935,7 @@ window.__ModuleLoader__.load({
 		function recentWriteComponent(start, duration) {
 			const end = start + duration + 200;
 			const tally = new Map();
-			for (const write of recentWrites) {
+			for (const write of probe().recentWrites) {
 				if (write.at < start - 200 || write.at > end || write.component === null) continue;
 				tally.set(write.component, (tally.get(write.component) ?? 0) + 1);
 			}
@@ -2739,1049 +2515,38 @@ window.__ModuleLoader__.load({
 			};
 		}
 
-		// ───────────── D. 宿主事件循环 + 链路 RTT / 吞吐 ─────────────
-		const sleep = (ms) => new Promise((resolve) => natives.setTimeout(resolve, ms));
-
-		/**
-		 * bundle 读写的两条通道:
-		 *   1. 客户端 remote face(@deepseek-ai/dsh-api-remotes 提供的 ctx.remote.pluginManager)
-		 *      —— 与插件管理器面板同一条路,不需要宿主重启;
-		 *   2. 本插件的宿主路由 /api/dsh-perf-hud/host —— 宿主半加载后才有,兼作 D 的事件循环数据源。
-		 * 面板与导出里都记 via,不假装知道数据从哪来。
-		 */
-		let remoteFace = null;
-
-		async function bundleOp(op, args) {
-			const manager = remoteFace === null ? null : remoteFace.pluginManager;
-			if (manager !== null && manager !== undefined) {
-				if (op === 'listBundles' && typeof manager.listBundles === 'function') {
-					return { ok: true, via: 'remote', bundles: await manager.listBundles() };
-				}
-				if (op === 'setBundle' && typeof manager.setBundleEnabled === 'function') {
-					return { ok: true, via: 'remote', result: await manager.setBundleEnabled(args.name, args.enabled) };
-				}
-			}
-			// 宿主路由的写操作要一次性票据:先 arm,再把 ticket 带上。票据 30 秒有效、
-			// 单次使用 —— confirm:true 只是调用方标志,宿主已经不认它了。
-			// 票据不是授权边界(同源脚本可以自己 arm 取票),只挡盲 CSRF 与重放。
-			if (op === 'setBundle') {
-				const armed = await hostOp({ op: 'arm' }, FETCH_TIMEOUT_MS.bundle);
-				if (armed.ok !== true || typeof armed.ticket !== 'string') {
-					return { ...armed, via: 'route', ok: false, error: armed.error ?? '宿主没有签发一次性票据' };
-				}
-				const payload = await hostOp({ ...args, op: 'setBundle', ticket: armed.ticket }, FETCH_TIMEOUT_MS.bundle);
-				return { ...payload, via: 'route' };
-			}
-			const payload = await hostOp(args, FETCH_TIMEOUT_MS.bundle);
-			return { ...payload, via: 'route' };
-		}
-
-		/** 一次宿主请求:GET 兼作 RTT/吞吐探针,POST 走 op 分发。 */
-		async function hostOp(body, ms = FETCH_TIMEOUT_MS.host) {
-			const { data } = await fetchJsonWithin(HOST_ROUTE, {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify(body),
-				credentials: 'same-origin',
-			}, ms);
-			return data;
-		}
-
-		/** RTT 探针:请求带 1KB cache-buster(别缓存,也别让代理吞掉);吞吐探针多要 64KB。 */
-		async function probeLink(kind) {
-			const started = performance.now();
-			// 后台采样开着时顺带续租约(`?ambient=1`):这条 GET 本来每 10 秒就有,不另加心跳请求。
-			// 客户端停下(关 HUD / 页面关掉 / 插件卸载)之后宿主租约到点自己停。
-			const ambientParam = state.render.ambient === true ? '&ambient=1' : '';
-			const query = kind === 'load'
-				? `?t=${Date.now()}&bytes=${LOAD_BYTES}${ambientParam}`
-				: `?t=${Date.now()}&pad=${'x'.repeat(1024)}${ambientParam}`;
-			try {
-				const { response, data: payload } = await fetchJsonWithin(`${HOST_ROUTE}${query}`, { cache: 'no-store', credentials: 'same-origin' }, FETCH_TIMEOUT_MS.host);
-				if (response.ok === false) throw new Error(`HTTP ${response.status}`);
-				const rtt = round1(performance.now() - started);
-				if (kind === 'load') {
-					const bytes = payload.pad === undefined ? 0 : payload.pad.length;
-					const kbps = rtt <= 0 ? 0 : round1(bytes / 1024 / (rtt / 1000));
-					state.host.link.push({ t: Date.now(), kind, rtt, kbps });
-					state.host.linkText = `${kbps}KiB/s`;
-					state.host.loadKbps = kbps;
-					state.host.loadState = 'ok';
-				} else {
-					state.host.link.push({ t: Date.now(), kind, rtt });
-				}
-				if (state.host.link.length > 300) state.host.link.shift();
-				const recovered = state.host.hostError !== null;
-				state.host.snapshot = payload.host ?? null;
-				state.host.hostAt = Date.now();
-				state.host.hostError = null;
-				if (payload.host?.eventWatch !== undefined) state.host.hostEvents = payload.host.eventWatch;
-				// 后台采样:回执照抄(开关 / 上次采到段 / 累计段数都从这一份读),并且只在
-				// "宿主那边多了一段"时发一次 ambientGet —— 不按固定节拍拉 profile。
-				const hostAmbient = payload.host?.ambient;
-				if (hostAmbient !== null && hostAmbient !== undefined && typeof hostAmbient === 'object') {
-					state.host.ambient = ambientReceipt(hostAmbient, Date.now());
-					if (state.render.ambient === true) {
-						if (ambientNeedsSync(hostAmbient)) void syncHostAmbient();
-						// 租约把宿主侧停了(比如标签页被冻结过两分钟):开关还开着就补一次
-						else if (hostAmbient.enabled !== true && hostAmbient.stopReason === 'lease-expired') void startHostAmbient();
-					}
-				}
-				// 第一次探测时宿主半可能还没加载(404),不能因此永久放弃事件监听。
-				if (recovered && state.host.hostEvents?.installed !== true) state.host.hostWatchAsked = false;
-				await requestHostEventWatch();
-			} catch (error) {
-				// 用户关掉 HUD 时 abort 是预期动作,不记成宿主错误,也不伪造一条 RTT 样本。
-				if (isAbortError(error)) return;
-				state.host.hostError = fetchFailureText(error, FETCH_TIMEOUT_MS.host);
-				if (kind === 'load') state.host.loadState = 'failed';
-				state.host.link.push({ t: Date.now(), kind, rtt: null, error: state.host.hostError });
-				if (state.host.link.length > 300) state.host.link.shift();
-			}
-		}
-
-		/** nearest-rank 分位:输入必须已升序。p50 不能用 values[floor(n*0.5)] 近似,那样 4 个样本会取到第 3 个。 */
-		function percentile(sorted, p) {
-			if (sorted.length === 0) return null;
-			const rank = Math.ceil((p / 100) * sorted.length) - 1;
-			return sorted[Math.min(Math.max(rank, 0), sorted.length - 1)];
-		}
-
-		/**
-		 * 让宿主装上 session/event 派发计时。每个页面会话只请求一次;
-		 * 装没装上以宿主回执为准,面板与导出都照实显示。
-		 */
-		async function requestHostEventWatch() {
-			if (state.host.hostWatchAsked || state.host.hostWatchOff) return;
-			state.host.hostWatchAsked = true;
-			try {
-				const payload = await hostOp({ op: 'watchEvents', enable: true });
-				state.host.hostEvents = payload.eventWatch ?? { installed: false, reason: '无回执', stats: {} };
-			} catch (error) {
-				// stop() 取消这一代时允许下次重新请求;真正的失败才记进面板。
-				if (isAbortError(error)) {
-					state.host.hostWatchAsked = false;
-					return;
-				}
-				state.host.hostEvents = { installed: false, reason: fetchFailureText(error, FETCH_TIMEOUT_MS.host), stats: {} };
-			}
-			dirty = true;
-		}
-
-		// ───────────── D2. 宿主进程 CPU 采样(按需 / 单飞 / 不假装成功)─────────────
-		/**
-		 * 采样时长:非数字 / 非正数一律回默认 5 秒,再夹到 [0.1, 30] 并保留一位小数。
-		 * 宿主半的 clampSeconds 做同一件事 —— 两边都夹,是因为"面板要采几秒"与"宿主接受几秒"
-		 * 不该由调用方各自记一份口径。
-		 */
-		function clampHostProfileSeconds(raw) {
-			const value = Number(raw);
-			if (!Number.isFinite(value) || value <= 0) return HOST_PROFILE_SECONDS;
-			return Math.round(Math.min(Math.max(value, HOST_PROFILE_MIN_SECONDS), HOST_PROFILE_MAX_SECONDS) * 10) / 10;
-		}
-
-		/** 发起采样的 POST body。**路由形状只有这一处** —— 面板按钮与控制台都从这里发,别各写一份。 */
-		function hostCpuProfileStartBody(seconds) {
-			return { op: 'profileStart', seconds: clampHostProfileSeconds(seconds) };
-		}
-
-		/**
-		 * 宿主对 profileStart 的回执 → 新状态。**纯函数**(不读时钟、不碰闭包):成功/失败两条分支
-		 * 与面板、事故包读的是同一份 —— 所以"宿主说开不起来、面板说采集中"在结构上不会发生。
-		 * 失败时保留上一次采到的 profile(证据不因一次失败消失),只把 phase / error 照实改掉。
-		 */
-		function hostCpuProfileAfterStart(current, receipt, seconds, at) {
-			const base = current === null || current === undefined ? {} : current;
-			const next = { ...base, requestedAt: at, finishedAt: 0 };
-			const fail = (error) => ({ ...next, phase: 'failed', error: String(error), finishedAt: at });
-			if (receipt === null || typeof receipt !== 'object') return fail('宿主没有回执(路由不可达,或响应不是 JSON)');
-			const collections = typeof receipt.collections === 'number' ? receipt.collections : (base.collections ?? 0);
-			const requested = typeof receipt.seconds === 'number' ? receipt.seconds : seconds;
-			if (receipt.ok !== true) {
-				const text = typeof receipt.error === 'string' && receipt.error !== '' ? receipt.error : '宿主回了失败,但没给原因';
-				return { ...next, phase: 'failed', error: text, seconds: requested, collections, finishedAt: at };
-			}
-			// ok:true 但 running 不是 true:不假装采起来了(V8 允许多会话并存,所以这里只信宿主的回执)
-			if (receipt.running !== true) {
-				return { ...next, phase: 'failed', error: '宿主回了 ok,但没有 running:true —— 不假装采起来了', seconds: requested, collections, finishedAt: at };
-			}
-			return { ...next, phase: 'running', error: '', seconds: requested, collections };
-		}
-
-		/**
-		 * 宿主对 profileGet 的回执 → 新状态(同样是纯函数)。
-		 * `running:true` 表示"还在采",不是失败 —— 轮询继续等。
-		 */
-		function hostCpuProfileAfterGet(current, receipt, at) {
-			const base = current === null || current === undefined ? {} : current;
-			const fail = (error) => ({ ...base, phase: 'failed', error: String(error), finishedAt: at });
-			if (receipt === null || typeof receipt !== 'object') return fail('宿主没有回执(路由不可达,或响应不是 JSON)');
-			const collections = typeof receipt.collections === 'number' ? receipt.collections : (base.collections ?? 0);
-			if (receipt.ok !== true) {
-				if (receipt.running === true) return { ...base, phase: 'running', collections };
-				const text = typeof receipt.error === 'string' && receipt.error !== '' ? receipt.error : '宿主回了失败,但没给原因';
-				return { ...base, phase: 'failed', error: text, collections, finishedAt: at };
-			}
-			const profile = receipt.profile;
-			// 空对象 / 缺 nodes 不算采到:结构不对就照实报,不拿它冒充一份采样
-			if (profile === null || typeof profile !== 'object' || !Array.isArray(profile.nodes)) {
-				return { ...base, phase: 'failed', error: '回执里没有 profile.nodes —— 不拿空对象冒充采样结果', collections, finishedAt: at };
-			}
-			return {
-				...base,
-				phase: 'done',
-				error: '',
-				meta: receipt.meta === null || receipt.meta === undefined ? null : receipt.meta,
-				profile,
-				collections,
-				finishedAt: at,
-			};
-		}
-
-		/**
-		 * 采一段宿主进程的 CPU profile:POST profileStart → 按 running 轮询 profileGet → 取回。
-		 *
-		 * 三条刻意的取舍:
-		 *   1. **按需、单飞**:采样本身有开销,不常开;同一页面同时点两次会直接返回"已在进行中",
-		 *      宿主的单飞是第二道闸。
-		 *   2. **不假装成功**:开不起来 / 取不回 / 超时都写 `phase:'failed'` + 宿主回来的**错误原文**
-		 *      (面板照原样显示);只有拿到 `profile.nodes` 才算 done。
-		 *   3. **跨代丢弃**:stop() 会 abort 这一代请求,回执到了也不许再改状态(与其它异步读取同一条规矩)。
-		 *
-		 * 返回**最终状态**(不抛):控制台 `__perfHud.cpuProfile(5)` 用它拿回执。
-		 */
-		async function startHostCpuProfile(rawSeconds) {
-			if (state.host.hostCpuProfile.phase === 'running') return state.host.hostCpuProfile;
-			const seconds = clampHostProfileSeconds(rawSeconds);
-			const epoch = state.render.epoch;
-			const at = Date.now();
-			state.host.hostCpuProfile = { ...state.host.hostCpuProfile, phase: 'running', seconds, requestedAt: at, finishedAt: 0, error: '' };
-			bump();
-			let receipt = null;
-			try {
-				receipt = await hostOp(hostCpuProfileStartBody(seconds));
-			} catch (error) {
-				if (state.render.epoch !== epoch) return state.host.hostCpuProfile;
-				state.host.hostCpuProfile = { ...state.host.hostCpuProfile, phase: 'failed', error: fetchFailureText(error, FETCH_TIMEOUT_MS.host), finishedAt: Date.now() };
-				bump();
-				return state.host.hostCpuProfile;
-			}
-			if (state.render.epoch !== epoch) return state.host.hostCpuProfile;
-			state.host.hostCpuProfile = hostCpuProfileAfterStart(state.host.hostCpuProfile, receipt, seconds, Date.now());
-			bump();
-			if (state.host.hostCpuProfile.phase !== 'running') return state.host.hostCpuProfile;
-			const deadline = Date.now() + Math.round(state.host.hostCpuProfile.seconds * 1000) + HOST_PROFILE_POLL_GRACE_MS;
-			let lastError = '';
-			while (Date.now() < deadline) {
-				await sleep(HOST_PROFILE_POLL_MS);
-				if (state.render.epoch !== epoch) return state.host.hostCpuProfile;
-				let got = null;
-				try {
-					got = await hostOp({ op: 'profileGet' });
-				} catch (error) {
-					// 取回失败 ≠ 采样失败:宿主那一侧可能已经采完,再轮一次就好(不在这里下结论)。
-					if (state.render.epoch !== epoch) return state.host.hostCpuProfile;
-					lastError = fetchFailureText(error, FETCH_TIMEOUT_MS.host);
-					continue;
-				}
-				state.host.hostCpuProfile = hostCpuProfileAfterGet(state.host.hostCpuProfile, got, Date.now());
-				bump();
-				if (state.host.hostCpuProfile.phase !== 'running') return state.host.hostCpuProfile;
-			}
-			state.host.hostCpuProfile = {
-				...state.host.hostCpuProfile,
-				phase: 'failed',
-				error: lastError === ''
-					? `超时:${Math.round(state.host.hostCpuProfile.seconds * 1000) + HOST_PROFILE_POLL_GRACE_MS}ms 内宿主一直在采样(宿主单飞挡着,不会自己重试)`
-					: `取回 profile 失败:${lastError}`,
-				finishedAt: Date.now(),
-			};
-			bump();
-			return state.host.hostCpuProfile;
-		}
-
-		// ───────────── D3. 武装窗口(方向 4:武装深录 + 方向 2 的按需版)─────────────
-		/**
-		 * 用户点一次「武装 60 秒」,只在这段时间里:
-		 *   ① 客户端装上深录插桩 + 精确归因(与深录开关同一套装法,但**不写 localStorage**);
-		 *   ② 宿主按 `ARMED_SEGMENT_SECONDS` 分段滚动采 CPU profile(窗口由这里给定、宿主到点自己停)。
-		 * 窗口里下一次达到触发线的卡顿,导出时会带上 `incident.timeline[]`(复用 A4 的契约,不加键)。
-		 *
-		 * 三条还原路径(缺一条都会污染后续读数):
-		 *   · **窗口结束**:`ARMED_TICK_MS` 的倒计时 tick 一到点就走 `disarmArmed('timeout')`;
-		 *   · **超时兜底**:一次性 deadline + 每帧 rAF 里的 deadline 检查 —— 后台节流把定时器拖住时,
-		 *     回到前台的第一帧一定还原;
-		 *   · **关 HUD / 用户关深录**:`stop()` 与 `setDeep(false)` 都先走 `disarmArmed(...)`。
-		 */
-		function clampArmedWindow(raw) {
-			const value = Number(raw);
-			if (!Number.isFinite(value) || value <= 0) return ARMED_WINDOW_SECONDS;
-			return Math.round(Math.min(Math.max(value, ARMED_MIN_WINDOW), ARMED_MAX_WINDOW) * 10) / 10;
-		}
-
-		function clampArmedSegment(raw) {
-			const value = Number(raw);
-			if (!Number.isFinite(value) || value <= 0) return ARMED_SEGMENT_SECONDS;
-			return Math.round(Math.min(Math.max(value, ARMED_MIN_SEGMENT), ARMED_MAX_SEGMENT) * 10) / 10;
-		}
-
-		function armedActive() {
-			return state.render.armed.phase === 'armed';
-		}
-
-		/** 开窗口时的状态。**纯函数**(不读时钟、不碰闭包):状态机本身可离线断言。 */
-		function armedPlanStart(current, options, nowMs) {
-			const prev = current === null || typeof current !== 'object' ? {} : current;
-			const opts = options === null || typeof options !== 'object' ? {} : options;
-			const windowSeconds = clampArmedWindow(opts.windowSeconds);
-			return {
-				phase: 'armed',
-				windowSeconds,
-				startedAt: nowMs,
-				endsAt: nowMs + Math.round(windowSeconds * 1000),
-				endedAt: 0,
-				reason: '',
-				wasDeep: opts.deep === true,
-				wasPrecise: opts.precise === true,
-				timer: 0,
-				deadline: 0,
-				syncTimer: 0,
-				captured: 0,
-				restored: typeof prev.restored === 'number' ? prev.restored : 0,
-				hostReceipt: {
-					phase: 'starting',
-					active: false,
-					segments: 0,
-					kept: 0,
-					windowSeconds,
-					segmentSeconds: clampArmedSegment(opts.segmentSeconds),
-					error: '',
-					stopReason: '',
-				},
-			};
-		}
-
-		/** 关窗口时的状态。**纯函数**;`restored` 是"真的回到默认档了吗"的计数。 */
-		function armedPlanEnd(current, reason, nowMs) {
-			const prev = current === null || typeof current !== 'object' ? {} : current;
-			const host = prev.hostReceipt === null || typeof prev.hostReceipt !== 'object' ? {} : prev.hostReceipt;
-			return {
-				...prev,
-				phase: 'ended',
-				endedAt: nowMs,
-				reason: typeof reason === 'string' && reason !== '' ? reason : 'manual',
-				timer: 0,
-				deadline: 0,
-				syncTimer: 0,
-				restored: (typeof prev.restored === 'number' ? prev.restored : 0) + 1,
-				hostReceipt: { ...host, active: false, phase: host.error === '' ? 'stopped' : 'failed' },
-			};
-		}
-
-		/** 到点没有?**纯函数**。三条还原路径都读它,口径只有一处。 */
-		function armedTickDue(armed, nowMs) {
-			if (armed === null || typeof armed !== 'object' || armed.phase !== 'armed') return false;
-			return Number.isFinite(armed.endsAt) && nowMs >= armed.endsAt;
-		}
-
-		// 路由形状只有一处:面板按钮、控制台、断言都从这里发,别各写一份。
-		function armedHostStartBody(windowSeconds, segmentSeconds) {
-			return { op: 'armedStart', windowSeconds: clampArmedWindow(windowSeconds), segmentSeconds: clampArmedSegment(segmentSeconds) };
-		}
-
-		function armedHostGetBody(since) {
-			const value = Number(since);
-			return { op: 'armedGet', since: Number.isFinite(value) ? Math.floor(value) : -1 };
-		}
-
-		function armedHostStopBody(reason) {
-			return { op: 'armedStop', reason: typeof reason === 'string' && reason !== '' ? reason : 'client-stop' };
-		}
-
-		/**
-		 * 宿主回执 → 面板/包里的状态。**纯函数**:成功/失败两条分支只在这一处判定,
-		 * 所以"宿主说开不起来、面板说武装中"在结构上不会发生。
-		 */
-		function armedHostReceipt(receipt) {
-			const base = {
-				ok: false, phase: 'failed', active: false, collecting: false,
-				segments: 0, kept: 0, windowSeconds: 0, segmentSeconds: 0,
-				startedAt: 0, endsAt: 0, stopReason: '', error: '',
-			};
-			if (receipt === null || typeof receipt !== 'object') {
-				return { ...base, error: '宿主没有回执(路由不可达,或响应不是 JSON)' };
-			}
-			if (receipt.ok !== true) {
-				return {
-					...base,
-					error: typeof receipt.error === 'string' && receipt.error !== '' ? receipt.error : '宿主回了失败,但没给原因',
-				};
-			}
-			const armed = receipt.armed === null || typeof receipt.armed !== 'object' ? null : receipt.armed;
-			if (armed === null) return { ...base, error: '宿主回了 ok,但没有 armed 状态 —— 不假装武装上了' };
-			const segments = Number(armed.segmentCount ?? armed.kept);
-			const kept = Number(armed.kept);
-			return {
-				ok: true,
-				phase: armed.active === true ? 'active' : (armed.stopReason === '' ? 'starting' : 'stopped'),
-				active: armed.active === true,
-				// 窗口停了但还有一段在收尾:客户端据此再等一次(最后一段常常正好压住事故)
-				collecting: armed.collecting === true,
-				segments: Number.isFinite(segments) ? segments : 0,
-				kept: Number.isFinite(kept) ? kept : 0,
-				windowSeconds: typeof armed.windowSeconds === 'number' ? armed.windowSeconds : 0,
-				segmentSeconds: typeof armed.segmentSeconds === 'number' ? armed.segmentSeconds : 0,
-				startedAt: typeof armed.startedAt === 'number' ? armed.startedAt : 0,
-				endsAt: typeof armed.endsAt === 'number' ? armed.endsAt : 0,
-				stopReason: typeof armed.stopReason === 'string' ? armed.stopReason : '',
-				error: typeof armed.error === 'string' ? armed.error : '',
-			};
-		}
-
-		/**
-		 * 宿主回执里的段 → 本地的 profile 记录(只收**结构合法**的段:空对象 / 缺 nodes / 缺
-		 * startedAt 一律跳过,不拿它冒充采样结果)。纯函数,便于断言"坏回执不会混进包里"。
-		 *
-		 * 武装窗口(`armedGet`)与后台采样(`ambientGet`)是同一种回执形状,所以校验只有这一份 ——
-		 * 两边各写一份的话,"坏段"迟早能从另一条路混进包里。
-		 */
-		function hostSegmentRecords(receipt) {
-			if (receipt === null || typeof receipt !== 'object' || receipt.ok !== true) return [];
-			const rows = Array.isArray(receipt.segments) ? receipt.segments : [];
-			const out = [];
-			for (const row of rows) {
-				if (row === null || typeof row !== 'object') continue;
-				const profile = row.profile;
-				const meta = row.meta === null || typeof row.meta !== 'object' ? null : row.meta;
-				if (profile === null || typeof profile !== 'object' || !Array.isArray(profile.nodes)) continue;
-				if (meta === null || !Number.isFinite(meta.startedAt) || !Number.isFinite(meta.endedAt)) continue;
-				const index = Number(row.index);
-				if (!Number.isFinite(index)) continue;
-				out.push({
-					index,
-					requestedSeconds: typeof row.requestedSeconds === 'number' ? row.requestedSeconds : null,
-					meta,
-					profile,
-				});
-			}
-			out.sort((a, b) => a.index - b.index);
-			return out;
-		}
-
-		/** 面板 / 控制台 / 断言读的武装状态(不回 profile 本体,它有几万个节点)。 */
-		function armedStatus() {
-			const armed = state.render.armed;
-			return {
-				phase: armed.phase,
-				windowSeconds: armed.windowSeconds,
-				startedAt: armed.startedAt > 0 ? new Date(armed.startedAt).toISOString() : null,
-				endsAt: armed.endsAt > 0 ? new Date(armed.endsAt).toISOString() : null,
-				endedAt: armed.endedAt > 0 ? new Date(armed.endedAt).toISOString() : null,
-				remainingMs: armed.phase === 'armed' ? Math.max(0, armed.endsAt - Date.now()) : 0,
-				reason: armed.reason,
-				captured: armed.captured,
-				restored: armed.restored,
-				instrumented: state.render.on === true && state.render.deep === true,
-				precise: state.render.precise === true,
-				host: { ...armed.hostReceipt },
-				profiles: state.host.armedProfiles.length,
-			};
-		}
-
-		// 宿主段是增量取的:同一时间只跑一次同步(再次触发只记一个"还要再取一次")。
-		let armedSyncing = false;
-		let armedSyncAgain = false;
-		// 窗口关掉之后,宿主那一侧可能还有**最后一段**在收尾(段的边界不跟着窗口走)。
-		// 定时器停了不能就此丢掉它:按宿主回执里的 collecting 再等几次,收完就停。
-		let armedWakeTimer = 0;
-		let armedWakeLeft = 0;
-		function wakeArmedSync(attempts) {
-			armedWakeLeft = attempts;
-			if (armedWakeTimer !== 0) natives.clearTimeout(armedWakeTimer);
-			armedWakeTimer = natives.setTimeout(() => {
-				armedWakeTimer = 0;
-				void syncHostArmed().then(() => {
-					armedWakeLeft -= 1;
-					if (armedWakeLeft > 0 && state.render.armed.hostReceipt.collecting === true) wakeArmedSync(armedWakeLeft);
-				});
-			}, ARMED_WAKE_MS);
-		}
-
-		async function startHostArmed(windowSeconds) {
-			const epoch = state.render.epoch;
-			const seconds = clampArmedWindow(windowSeconds);
-			const segmentSeconds = clampArmedSegment(ARMED_SEGMENT_SECONDS);
-			state.render.armed = {
-				...state.render.armed,
-				hostReceipt: { ...state.render.armed.hostReceipt, phase: 'starting', windowSeconds: seconds, segmentSeconds, error: '' },
-			};
-			bump();
-			let receipt = null;
-			try {
-				receipt = await hostOp(armedHostStartBody(seconds, segmentSeconds));
-			} catch (error) {
-				if (state.render.epoch !== epoch) return null;
-				if (isAbortError(error)) return null;
-				const summary = armedHostReceipt(null);
-				const host = { ...summary, error: fetchFailureText(error, FETCH_TIMEOUT_MS.host) };
-				if (state.render.armed.phase === 'armed') state.render.armed = { ...state.render.armed, hostReceipt: host };
-				bump();
-				return host;
-			}
-			if (state.render.epoch !== epoch) return null;
-			const summary = armedHostReceipt(receipt);
-			if (state.render.armed.phase === 'armed') {
-				state.render.armed = {
-					...state.render.armed,
-					hostReceipt: { ...summary, phase: summary.ok === true ? 'active' : 'failed', error: summary.error },
-				};
-			}
-			bump();
-			if (summary.ok === true) void syncHostArmed();
-			return summary;
-		}
-
-		/** 增量取回宿主已完成的段(以及宿主那边的状态)。失败只记原因,不让武装窗口崩掉。 */
-		async function syncHostArmed() {
-			if (state.render.armed.startedAt === 0) return null;
-			if (armedSyncing === true) { armedSyncAgain = true; return null; }
-			armedSyncing = true;
-			const epoch = state.render.epoch;
-			try {
-				for (;;) {
-					armedSyncAgain = false;
-					const last = state.host.armedProfiles.length === 0
-						? -1
-						: state.host.armedProfiles[state.host.armedProfiles.length - 1].index;
-					let receipt = null;
-					try {
-						receipt = await hostOp(armedHostGetBody(last));
-					} catch (error) {
-						if (state.render.epoch !== epoch) return null;
-						if (isAbortError(error) === false) {
-							state.render.armed = {
-								...state.render.armed,
-								hostReceipt: { ...state.render.armed.hostReceipt, error: fetchFailureText(error, FETCH_TIMEOUT_MS.host) },
-							};
-							bump();
-						}
-						return null;
-					}
-					if (state.render.epoch !== epoch) return null;
-					const summary = armedHostReceipt(receipt);
-					const records = hostSegmentRecords(receipt);
-					for (const record of records) {
-						if (state.host.armedProfiles.some((row) => row.index === record.index)) continue;
-						if (state.host.armedProfiles.length >= ARMED_SEGMENTS_MAX) break;
-						state.host.armedProfiles.push({ ...record, receivedAt: Date.now() });
-					}
-					const previous = state.render.armed.hostReceipt;
-					state.render.armed = {
-						...state.render.armed,
-						hostReceipt: {
-							...previous,
-							...summary,
-							// 计数器只增不减:某次回执刚好落在两次段边界之间时,别把"已有 2 段"写成 0
-							segments: Math.max(previous.segments ?? 0, summary.segments),
-							kept: Math.max(previous.kept ?? 0, summary.kept),
-							phase: state.render.armed.phase === 'armed'
-								? (summary.active === true ? 'active' : previous.phase)
-								: 'stopped',
-						},
-					};
-					bump();
-					if (armedSyncAgain !== true) break;
-				}
-				return state.render.armed.hostReceipt;
-			} finally {
-				armedSyncing = false;
-			}
-		}
-
-		async function stopHostArmed(reason) {
-			const epoch = state.render.epoch;
-			state.render.armed = {
-				...state.render.armed,
-				hostReceipt: { ...state.render.armed.hostReceipt, phase: 'stopping' },
-			};
-			let receipt = null;
-			try {
-				receipt = await hostOp(armedHostStopBody(reason));
-			} catch (error) {
-				if (state.render.epoch !== epoch) return null;
-				if (isAbortError(error) === false) {
-					state.render.armed = {
-						...state.render.armed,
-						hostReceipt: { ...state.render.armed.hostReceipt, phase: 'failed', error: fetchFailureText(error, FETCH_TIMEOUT_MS.host) },
-					};
-					bump();
-				}
-				return null;
-			}
-			if (state.render.epoch !== epoch) return null;
-			const summary = armedHostReceipt(receipt);
-			state.render.armed = {
-				...state.render.armed,
-				hostReceipt: {
-					...state.render.armed.hostReceipt,
-					...summary,
-					active: false,
-					phase: summary.ok === true ? 'stopped' : 'failed',
-				},
-			};
-			bump();
-			return summary;
-		}
-
-		/**
-		 * 开一个武装窗口:装临时插桩 + 让宿主分段采样。返回回执(控制台 `__perfHud.arm()` 读它)。
-		 * HUD 关着时直接拒绝:插桩在"没在采"的状态下装上只会污染别人。
-		 */
-		function armNow(rawSeconds) {
-			if (state.render.on !== true) {
-				return { ok: false, state: 'disabled', reason: 'HUD 关着:插桩只在 HUD 开着时才有意义' };
-			}
-			const current = state.render.armed;
-			if (current.phase === 'armed') {
-				return { ok: true, state: 'already', windowSeconds: current.windowSeconds, remainingMs: Math.max(0, current.endsAt - Date.now()) };
-			}
-			const now = Date.now();
-			const windowSeconds = clampArmedWindow(rawSeconds);
-			// 上一轮关窗口后可能还挂着一个"等最后一段收尾"的唤醒:新窗口不要它再跑
-			if (armedWakeTimer !== 0) { natives.clearTimeout(armedWakeTimer); armedWakeTimer = 0; armedWakeLeft = 0; }
-			// 新窗口 = 新的一段证据:上一轮留下的宿主段属于另一个窗口,不该混进这一轮的事故包
-			state.host.armedProfiles.length = 0;
-			state.render.armed = armedPlanStart(current, {
-				windowSeconds,
-				segmentSeconds: ARMED_SEGMENT_SECONDS,
-				deep: state.render.deep,
-				precise: state.render.precise,
-			}, now);
-			// 临时插桩:与深录开关**同一套装法**,但不写 localStorage —— 刷新即还原,默认档不被污染
-			state.render.deep = true;
-			state.render.precise = true;
-			primeBundleMaps();
-			markResolved();
-			applyProbeState();
-			dirty = true;
-			const armed = state.render.armed;
-			armed.timer = natives.setInterval(armedTick, ARMED_TICK_MS);
-			armed.deadline = natives.setTimeout(() => { disarmArmed('timeout'); }, Math.max(0, armed.endsAt - now));
-			armed.syncTimer = natives.setInterval(() => { void syncHostArmed(); }, ARMED_SYNC_MS);
-			bump();
-			void startHostArmed(windowSeconds);
-			return {
-				ok: true,
-				state: 'armed',
-				windowSeconds,
-				endsAt: new Date(armed.endsAt).toISOString(),
-				host: 'starting',
-			};
-		}
-
-		/**
-		 * 还原:清定时器、回到武装前的档位、卸插桩,并让宿主停(它自己也会到点停)。
-		 * 宿主那一侧再取一次已完成的段 —— 事故常常正好落在窗口末尾那一两段里。
-		 */
-		function disarmArmed(reason) {
-			const armed = state.render.armed;
-			if (armed.phase !== 'armed') return { ok: false, state: armed.phase };
-			const text = typeof reason === 'string' && reason !== '' ? reason : 'manual';
-			natives.clearInterval(armed.timer);
-			natives.clearTimeout(armed.deadline);
-			natives.clearInterval(armed.syncTimer);
-			state.render.armed = armedPlanEnd(armed, text, Date.now());
-			// 还原到窗口前的档位:用户本来就开着深录就保持开,本来关着就真的关回去
-			state.render.deep = armed.wasDeep === true;
-			state.render.precise = armed.wasPrecise === true;
-			if (state.render.precise) primeBundleMaps();
-			markResolved();
-			applyProbeState();
-			dirty = true;
-			bump();
-			void stopHostArmed(text).then(() => {
-				void syncHostArmed();
-				// 最后一段可能还在宿主里收尾:再等两三次把它取回来(收完自动停,不常开)
-				wakeArmedSync(3);
-			});
-			return {
-				ok: true,
-				state: 'ended',
-				reason: text,
-				captured: armed.captured,
-				profiles: state.host.armedProfiles.length,
-				deep: state.render.deep === true,
-				precise: state.render.precise === true,
-			};
-		}
-
-		/** 倒计时 tick:到点就还原(正常结束路径);没到点只刷新面板上的剩余秒数。 */
-		function armedTick() {
-			const armed = state.render.armed;
-			if (armed.phase !== 'armed') return;
-			if (armedTickDue(armed, Date.now())) { disarmArmed('timeout'); return; }
-			bump();
-		}
-
-		// ───────────── 后台宿主采样(方向 2 的常开版,默认关)─────────────
-		/**
-		 * 武装窗口是"用户开一个窗口等下一次卡顿";后台采样是"一直低占空比地采,卡顿发生时宿主那段
-		 * 已经存在"。代价必须说清:采样本身有开销(V8 每次采样都要走 TickSample),所以**默认关**,
-		 * 只有用户打开之后才有数据。
-		 *
-		 * 三条刻意的取舍:
-		 *   ① **开关只存 localStorage**(`LS_AMBIENT`),不进 profile —— 与深录 / 精确归因同一条;
-		 *      默认关,打开后刷新仍然开着(用户显式开的东西不该被刷新偷走)。
-		 *   ② **间隔 / 段长 / 留几段只在宿主那一处**(index.js 的 AMBIENT_*):客户端不传、不复制,
-		 *      面板与事故包都读宿主回执。少一份常量就少一次"文档说 5 分钟、代码采 5 秒"。
-		 *   ③ **不假装成功**:宿主起不来就照实把错误原文写进回执(`phase: 'failed'`),开关会照用户
-		 *      的意思留在"开",但状态行说清"宿主侧没起来"。
-		 *
-		 * 取回段只在两种时机:宿主快照说 `lastIndex` 涨了(那条 GET 本来每 10 秒就有),以及事故刚
-		 * 结算时(事故窗口很可能正压在刚采完的那一段上)。**不按固定节拍拉 profile**,也不给采集侧
-		 * 加定时器 —— 关掉开关时只清请求代际,宿主那边另有租约兜底。
-		 */
-		function ambientHostStartBody() {
-			// 三个参数一个都不传:常量只有宿主那一处。
-			return { op: 'ambientStart' };
-		}
-
-		function ambientHostGetBody(since) {
-			const value = Number(since);
-			return { op: 'ambientGet', since: Number.isFinite(value) ? Math.floor(value) : -1 };
-		}
-
-		function ambientHostStopBody(reason) {
-			return { op: 'ambientStop', reason: typeof reason === 'string' && reason !== '' ? reason : 'client-stop' };
-		}
-
-		/**
-		 * 宿主回执 → 面板 / 包读的那一份。**纯函数**(时钟也从参数进),两种形状都收:
-		 * POST 的 `{ ok, ambient }` 与 GET 快照里那个 state 对象。两份判定迟早会漂成
-		 * "面板说开、宿主说关",所以只有这一处。
-		 */
-		function ambientReceipt(receipt, nowMs) {
-			const at = Number.isFinite(nowMs) ? nowMs : 0;
-			const base = {
-				ok: false, phase: 'failed', enabled: false,
-				intervalSeconds: 0, segmentSeconds: 0, keep: 0,
-				collected: 0, total: 0, lastAt: 0, lastIndex: -1, nextAt: 0,
-				skipped: 0, yielded: 0, aborted: 0, stopReason: '', error: '', at,
-			};
-			if (receipt === null || typeof receipt !== 'object') {
-				return { ...base, error: '宿主没有回执(路由不可达,或响应不是 JSON)' };
-			}
-			const raw = receipt.ambient !== null && typeof receipt.ambient === 'object' ? receipt.ambient : receipt;
-			const ok = receipt.ok === undefined ? true : receipt.ok === true;
-			if (ok !== true) {
-				return { ...base, error: typeof receipt.error === 'string' && receipt.error !== '' ? receipt.error : '宿主回了失败,但没给原因' };
-			}
-			if (typeof raw.enabled !== 'boolean') {
-				return { ...base, error: '宿主回了 ok,但没有采样状态 —— 不假装开起来了' };
-			}
-			const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
-			return {
-				ok: true,
-				// 宿主"开着但没在采"(段与段之间的空档)也是 active:面板要显示的是"这个功能在跑",
-				// 不是"这一刻恰好在采";`collecting` 由 ambientStatus 单独给。
-				phase: raw.enabled === true ? 'active' : (raw.stopReason === '' ? 'idle' : 'stopped'),
-				enabled: raw.enabled === true,
-				intervalSeconds: num(raw.intervalSeconds),
-				segmentSeconds: num(raw.segmentSeconds),
-				keep: num(raw.keep) > 0 ? num(raw.keep) : 0,
-				collected: num(raw.collected),
-				total: num(raw.total),
-				lastAt: num(raw.lastAt),
-				lastIndex: Number.isFinite(Number(raw.lastIndex)) ? Number(raw.lastIndex) : -1,
-				nextAt: num(raw.nextAt),
-				skipped: num(raw.skipped),
-				yielded: num(raw.yielded),
-				aborted: num(raw.aborted),
-				stopReason: typeof raw.stopReason === 'string' ? raw.stopReason : '',
-				error: typeof raw.error === 'string' ? raw.error : '',
-				at,
-			};
-		}
-
-		/** 面板 / 控制台 / 断言读的后台采样状态(不回 profile 本体,段有几万个节点)。 */
-		function ambientStatus() {
-			const receipt = state.host.ambient;
-			return {
-				on: state.render.ambient === true,
-				enabled: receipt !== null && receipt.enabled === true,
-				phase: receipt === null ? 'idle' : receipt.phase,
-				intervalSeconds: receipt === null ? 0 : receipt.intervalSeconds,
-				segmentSeconds: receipt === null ? 0 : receipt.segmentSeconds,
-				keep: receipt === null ? 0 : receipt.keep,
-				collected: receipt === null ? 0 : receipt.collected,
-				total: receipt === null ? 0 : receipt.total,
-				lastAt: receipt === null || receipt.lastAt <= 0 ? null : new Date(receipt.lastAt).toISOString(),
-				skipped: receipt === null ? 0 : receipt.skipped,
-				yielded: receipt === null ? 0 : receipt.yielded,
-				error: receipt === null ? '' : receipt.error,
-				profiles: state.host.ambientProfiles.length,
-			};
-		}
-
-		/** 秒数 → 人话(`300` → `5 分钟`、`0.5` → `0.5 秒`)。只给面板那一行用。 */
-		function ambientSpanText(seconds) {
-			const value = Number(seconds);
-			if (!Number.isFinite(value) || value <= 0) return '';
-			if (value >= 60) return `${round1(value / 60)}${translate('ambientMinute')}`;
-			return `${round1(value)}${translate('ambientSecond')}`;
-		}
-
-		/**
-		 * 设置页 / 开发者详情共用的状态行:**开 / 关 + 宿主回执**,不猜。
-		 * 返回空字符串 = 这一行不该出现(宿主半没有这个 op,而且用户从没开过 —— 摆了也只是噪音)。
-		 */
-		function ambientStatusText() {
-			const receipt = state.host.ambient;
-			const on = state.render.ambient === true;
-			if (on !== true && receipt === null) return '';
-			const parts = [on ? translate('ambientOn') : translate('ambientOff')];
-			if (receipt === null) {
-				parts.push(on === true ? translate('ambientWaitHost') : translate('ambientNever'));
-				return parts.join(' · ');
-			}
-			if (receipt.ok !== true) {
-				parts.push(`${translate('ambientFailed')}: ${String(receipt.error).slice(0, 28)}`);
-				return parts.join(' · ');
-			}
-			// 开关开着、宿主侧却没在采(租约被冻结的标签页放过期了 / 刚被顶掉):照实说,不装作在采
-			if (on === true && receipt.enabled !== true) parts.push(translate('ambientHostSideOff'));
-			// 频率只在真有两个数时给:0 是"宿主还没回这一项",不是"每 0 秒一次"
-			if (receipt.intervalSeconds > 0 && receipt.segmentSeconds > 0) {
-				parts.push(`${translate('ambientEvery')} ${ambientSpanText(receipt.intervalSeconds)} · ${translate('ambientSampleLabel')} ${ambientSpanText(receipt.segmentSeconds)}`);
-			}
-			parts.push(receipt.lastAt > 0 ? `${translate('ambientLast')} ${clock(receipt.lastAt)}` : translate('ambientNever'));
-			parts.push(`${translate('ambientTotal')} ${receipt.total}${translate('ambientSegments')}`);
-			return parts.join(' · ');
-		}
-
-		/** 打开 / 关闭这个开关(只存 localStorage,不进 profile)。 */
-		function setAmbient(on) {
-			const want = on === true;
-			state.render.ambient = want;
-			try { localStorage.setItem(LS_AMBIENT, want ? '1' : '0'); } catch (error) { /* 记不住就本次会话有效 */ }
-			// 记住"这一代"的开关意图:在途回执只改状态,不改用户的意图
-			if (want) void startHostAmbient();
-			else void stopHostAmbient('disabled');
-			bump();
-			return want;
-		}
-
-		/** 让宿主进入后台采样。失败照实写进回执,开关按用户的意思留在"开"。 */
-		async function startHostAmbient() {
-			const epoch = state.render.epoch;
-			let receipt = null;
-			try {
-				receipt = await hostOp(ambientHostStartBody());
-			} catch (error) {
-				if (isAbortError(error)) return null;
-				if (state.render.epoch !== epoch) return null;
-				state.host.ambient = { ...ambientReceipt(null, Date.now()), error: fetchFailureText(error, FETCH_TIMEOUT_MS.host) };
-				bump();
-				return null;
-			}
-			if (state.render.epoch !== epoch) return null;
-			const summary = ambientReceipt(receipt, Date.now());
-			state.host.ambient = summary;
-			bump();
-			// 宿主那边可能已经攒了几段(上一个页面会话采的):立刻取回来
-			if (summary.ok === true) void syncHostAmbient();
-			return summary;
-		}
-
-		/** 让宿主停下。宿主那边另有租约兜底,所以这个请求丢了也不会留下常开的采样。 */
-		async function stopHostAmbient(reason) {
-			const epoch = state.render.epoch;
-			let receipt = null;
-			try {
-				receipt = await hostOp(ambientHostStopBody(reason));
-			} catch (error) {
-				if (isAbortError(error)) return null;
-				if (state.render.epoch !== epoch) return null;
-				const previous = state.host.ambient;
-				state.host.ambient = {
-					...(previous === null ? ambientReceipt(null, Date.now()) : previous),
-					ok: previous === null ? false : previous.ok,
-					enabled: false,
-					phase: 'failed',
-					error: fetchFailureText(error, FETCH_TIMEOUT_MS.host),
-					at: Date.now(),
-				};
-				bump();
-				return null;
-			}
-			if (state.render.epoch !== epoch) return null;
-			state.host.ambient = ambientReceipt(receipt, Date.now());
-			bump();
-			return state.host.ambient;
-		}
-
-		let ambientSyncing = false;
-
-		/** 增量取回后台段(以及宿主那边的状态)。失败只记原因,不清已经取回的段。 */
-		async function syncHostAmbient() {
-			if (ambientSyncing === true) return null;
-			ambientSyncing = true;
-			const epoch = state.render.epoch;
-			try {
-				const last = state.host.ambientProfiles.length === 0
-					? -1
-					: state.host.ambientProfiles[state.host.ambientProfiles.length - 1].index;
-				let receipt = null;
-				try {
-					receipt = await hostOp(ambientHostGetBody(last));
-				} catch (error) {
-					if (isAbortError(error) === false && state.render.epoch === epoch) {
-						const previous = state.host.ambient;
-						state.host.ambient = {
-							...(previous === null ? ambientReceipt(null, Date.now()) : previous),
-							ok: false,
-							phase: 'failed',
-							error: fetchFailureText(error, FETCH_TIMEOUT_MS.host),
-							at: Date.now(),
-						};
-						bump();
-					}
-					return null;
-				}
-				if (state.render.epoch !== epoch) return null;
-				const summary = ambientReceipt(receipt, Date.now());
-				state.host.ambient = summary;
-				const records = hostSegmentRecords(receipt);
-				// 客户端留几段以**宿主回执**为准(常量只有宿主那一处);没有回执才用兜底数。
-				const keep = summary.keep > 0 ? summary.keep : AMBIENT_KEEP_FALLBACK;
-				for (const record of records) {
-					if (state.host.ambientProfiles.some((row) => row.index === record.index)) continue;
-					state.host.ambientProfiles.push({ ...record, receivedAt: Date.now() });
-				}
-				state.host.ambientProfiles.sort((a, b) => a.index - b.index);
-				while (state.host.ambientProfiles.length > keep) state.host.ambientProfiles.shift();
-				bump();
-				return summary;
-			} finally {
-				ambientSyncing = false;
-			}
-		}
-
-		/** 宿主快照里已经有段了(而且是我们没见过的)→ 取一次。只在有新段时发请求。 */
-		function ambientNeedsSync(snapshot) {
-			if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') return false;
-			const lastIndex = Number(snapshot.lastIndex);
-			if (!Number.isFinite(lastIndex) || lastIndex < 0) return false;
-			const known = state.host.ambientProfiles.length === 0
-				? -1
-				: state.host.ambientProfiles[state.host.ambientProfiles.length - 1].index;
-			return lastIndex > known;
-		}
-
-		/** 只看状态、不回 profile 本体(它有几万个节点);要原始文件用 downloadHostCpuProfile()。 */
-		function hostCpuProfileState() {
-			const { profile, ...rest } = state.host.hostCpuProfile;
-			return { ...rest, hasProfile: profile !== null, profileNodes: profile === null ? 0 : profile.nodes.length };
-		}
-
-		/** 把最近一次采到的 .cpuprofile 存成文件(**本地**文件:导出件里只有汇总)。 */
-		function downloadHostCpuProfile() {
-			const profile = state.host.hostCpuProfile.profile;
-			if (profile === null) return false;
-			const meta = state.host.hostCpuProfile.meta;
-			const endedAt = meta !== null && meta !== undefined && typeof meta.endedAt === 'number' ? meta.endedAt : Date.now();
-			const d = new Date(endedAt);
-			const p = (n) => (String(n).length < 2 ? `0${n}` : String(n));
-			const name = `perf-hud-host-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${round1(state.host.hostCpuProfile.seconds)}s.cpuprofile`;
-			const url = URL.createObjectURL(new Blob([JSON.stringify(profile)], { type: 'application/json' }));
-			const link = document.createElement('a');
-			link.href = url;
-			link.download = name;
-			link.click();
-			natives.setTimeout(() => URL.revokeObjectURL(url), 2000);
-			return true;
-		}
-
-		/**
-		 * 宿主快照的**四态**(外加路由不可达)。
-		 * 参考官方 Inspector 的 `disconnected` 标记:保留最后的快照,但必须说明它已经过期 / 没采到,
-		 * 不能把旧数字当成"现在" —— 零样本时更不能给出「链路已排除」。
-		 */
-		function hostFreshness(now = Date.now()) {
-			const loop = state.host.snapshot === null || state.host.snapshot === undefined ? null : state.host.snapshot.eventLoop ?? null;
-			if (state.host.hostError !== null) return { state: 'unreachable', loop: null, ageMs: null };
-			if (loop === null) return { state: state.host.hostAt === 0 ? 'warming' : 'unsupported', loop: null, ageMs: null };
-			const ageMs = state.host.hostAt > 0 ? Math.max(0, now - state.host.hostAt) : null;
-			if (state.host.snapshot.eventLoopLive === false) return { state: 'unsupported', loop, ageMs };
-			if (ageMs === null) return { state: 'warming', loop, ageMs };
-			if (ageMs > HOST_STALE_MS) return { state: 'stale', loop, ageMs };
-			if (loop.seconds === 0 || loop.p50 === null || loop.p99 === null) return { state: 'warming', loop, ageMs };
-			return { state: 'live', loop, ageMs };
-		}
-
-		/**
-		 * 宿主 event-loop 那一行的值。p50/p99/**max** 三个都给:只给 p99 会把偶发的秒级停顿
-		 * 藏掉(max 才是"最坏卡了多久";宿主半每秒采一次,ring 保留 300 秒)。
-		 * 老版本宿主半没有 max 字段 → 如实只给 p50/p99,不补 0。
-		 */
-		function hostLoopText(loop) {
-			if (loop === null || loop === undefined) return translate('notYet');
-			if (loop.p50 === null || loop.p50 === undefined || loop.p99 === null || loop.p99 === undefined) return translate('notYet');
-			const head = `p50 ${loop.p50}ms · p99 ${loop.p99}ms`;
-			return loop.max === undefined || loop.max === null ? head : `${head} · ${translate('maxLabel')} ${loop.max}ms`;
-		}
-
-		/** 宿主那一行的**带状态**文案:不可达 / 未采到 / 等样本 / 过期 / 正常。 */
-		function hostLoopStateText() {
-			const fresh = hostFreshness();
-			if (fresh.state === 'unreachable') return `${translate('hostDown')}:${String(state.host.hostError).slice(0, 26)}`;
-			if (fresh.state === 'unsupported') return translate('hostUnsupported');
-			if (fresh.state === 'warming') return translate('hostWarming');
-			const text = hostLoopText(fresh.loop);
-			if (fresh.state === 'stale') return `${text} · ${translate('hostStale')} ${Math.max(1, Math.round(fresh.ageMs / 1000))}s`;
-			return text;
-		}
-
-		function hostEventsText() {
-			// 不叫 `watch`:那个名字在这一层是 `state.watch` 的别名(见「状态四片」断言),
-			// 同名两种来源会让"它指向哪一片"变成运行时才能判断的事。
-			const receipt = state.host.hostEvents;
-			if (receipt === null) return translate('notYet');
-			if (receipt.installed !== true) return `${translate('notInstalled')}${receipt.reason === undefined || receipt.reason === '' ? '' : `: ${String(receipt.reason).slice(0, 22)}`}`;
-			const rows = Object.entries(receipt.stats ?? {}).sort((a, b) => b[1].ms - a[1].ms);
-			if (rows.length === 0) return translate('waiting');
-			return rows.slice(0, 2).map(([name, stat]) => `${name} ${stat.count}${translate('times')} · ${translate('cumulative')} ${stat.ms}ms · ${translate('peak')} ${stat.max}ms`).join(' / ');
-		}
-
-		/** 近 N 秒的 RTT 分位(只算成功的 RTT 探测,不含吞吐)。 */
-		function linkStats(seconds = 60) {
-			const cutoff = Date.now() - seconds * 1000;
-			const values = state.host.link
-				.filter((row) => row.kind === 'rtt' && row.t >= cutoff && typeof row.rtt === 'number')
-				.map((row) => row.rtt)
-				.sort((a, b) => a - b);
-			if (values.length === 0) return { count: 0, p50: null, p99: null, max: null };
-			return {
-				count: values.length,
-				p50: percentile(values, 50),
-				p99: percentile(values, 99),
-				max: percentile(values, 100),
-			};
-		}
-
-		function hostP99() {
-			return state.host.snapshot?.eventLoop?.p99 ?? null;
-		}
-
-		/** 吞吐显示:数值按 1024 进制折算(应用层字节 / 秒),所以标签用 KiB/s、>=1024 折 MiB/s(省一行宽度)。 */
-		function throughputText() {
-			if (state.host.loadState === 'pending') return translate('sampling');
-			if (state.host.loadState === 'failed') return translate('failed');
-			const kbps = state.host.loadKbps;
-			if (typeof kbps !== 'number') return state.host.linkText;
-			return kbps >= 1024 ? `${Math.round(kbps / 1024 * 10) / 10}MiB/s` : `${kbps}KiB/s`;
-		}
-
+		function sleep(...args) { return host().sleep(...args); }
+		function bundleOp(...args) { return host().bundleOp(...args); }
+		function hostOp(...args) { return host().hostOp(...args); }
+		function probeLink(...args) { return host().probeLink(...args); }
+		function requestHostEventWatch(...args) { return host().requestHostEventWatch(...args); }
+		function startHostCpuProfile(...args) { return host().startHostCpuProfile(...args); }
+		function armedActive(...args) { return host().armedActive(...args); }
+		function armedStatus(...args) { return host().armedStatus(...args); }
+		function wakeArmedSync(...args) { return host().wakeArmedSync(...args); }
+		function startHostArmed(...args) { return host().startHostArmed(...args); }
+		function syncHostArmed(...args) { return host().syncHostArmed(...args); }
+		function stopHostArmed(...args) { return host().stopHostArmed(...args); }
+		function armNow(...args) { return host().armNow(...args); }
+		function disarmArmed(...args) { return host().disarmArmed(...args); }
+		function armedTick(...args) { return host().armedTick(...args); }
+		function ambientStatus(...args) { return host().ambientStatus(...args); }
+		function ambientSpanText(...args) { return host().ambientSpanText(...args); }
+		function ambientStatusText(...args) { return host().ambientStatusText(...args); }
+		function setAmbient(...args) { return host().setAmbient(...args); }
+		function startHostAmbient(...args) { return host().startHostAmbient(...args); }
+		function stopHostAmbient(...args) { return host().stopHostAmbient(...args); }
+		function syncHostAmbient(...args) { return host().syncHostAmbient(...args); }
+		function ambientNeedsSync(...args) { return host().ambientNeedsSync(...args); }
+		function hostCpuProfileState(...args) { return host().hostCpuProfileState(...args); }
+		function downloadHostCpuProfile(...args) { return host().downloadHostCpuProfile(...args); }
+		function hostFreshness(...args) { return host().hostFreshness(...args); }
+		function hostLoopText(...args) { return host().hostLoopText(...args); }
+		function hostLoopStateText(...args) { return host().hostLoopStateText(...args); }
+		function hostEventsText(...args) { return host().hostEventsText(...args); }
+		function linkStats(...args) { return host().linkStats(...args); }
+		function hostP99(...args) { return host().hostP99(...args); }
+		function throughputText(...args) { return host().throughputText(...args); }
 		/**
 		 * 一条长任务算哪条腿。
 		 * 注意:fiber 腿要求"非外壳组件",被 looksLikeInfrastructure 挡掉的名字不算 fiber 腿,
@@ -4193,7 +2958,7 @@ window.__ModuleLoader__.load({
 		 * (`capabilities` / `redactionReport` 里都照实写着)。
 		 */
 		// v2:incident 增加 `integrity`(captureComplete / loafDropped / longTaskDropped / reasons)。
-		const PACK_SCHEMA_VERSION = 2;
+		const PACK_SCHEMA_VERSION = 3;
 
 		/**
 		 * 导出件会被交到外部 AI / 同事手里,所以**先做减法,再把减了什么写进 `context.redaction`**。
@@ -4330,24 +3095,7 @@ window.__ModuleLoader__.load({
 		 * 面板上那几行回调归因在没装的时候如实写"未开插桩",而不是假装读数为 0。
 		 * 还原时只在"当前仍是我们那份包装"时才写回,避免踩掉别人的包装(同 §5)。
 		 */
-		function applyProbeState() {
-			const want = state.render.on === true && state.render.deep === true;
-			if (want) {
-				W.setTimeout = wrappers.timeout;
-				W.setInterval = wrappers.interval;
-				W.requestAnimationFrame = wrappers.raf;
-				Node.prototype.appendChild = mutWrappers.appendChild;
-				Node.prototype.insertBefore = mutWrappers.insertBefore;
-				Element.prototype.setAttribute = mutWrappers.setAttribute;
-				return;
-			}
-			if (W.setTimeout === wrappers.timeout) W.setTimeout = natives.setTimeout;
-			if (W.setInterval === wrappers.interval) W.setInterval = natives.setInterval;
-			if (W.requestAnimationFrame === wrappers.raf) W.requestAnimationFrame = natives.requestAnimationFrame;
-			if (Node.prototype.appendChild === mutWrappers.appendChild) Node.prototype.appendChild = mutNatives.appendChild;
-			if (Node.prototype.insertBefore === mutWrappers.insertBefore) Node.prototype.insertBefore = mutNatives.insertBefore;
-			if (Element.prototype.setAttribute === mutWrappers.setAttribute) Element.prototype.setAttribute = mutNatives.setAttribute;
-		}
+		function applyProbeState(...args) { return probe().applyProbeState(...args); }
 
 		/** 深录开关:插桩 + 精确归因一起进出(两者是"要抓全"的同一件事)。 */
 		function setDeep(on) {
@@ -4476,36 +3224,16 @@ window.__ModuleLoader__.load({
 		//   ③ HUD 被关(disable / 卸载)= stopped。三档都只加 canceled,不记样本。
 
 		/** 点击落点 → 会话行。`data-row-key^="session:"` 只在这一个入口判定。 */
-		function sessionRowOf(node) {
-			const element = node !== null && typeof node === 'object' && node.nodeType === 3 ? node.parentElement : node;
-			if (element === null || element === undefined || typeof element !== 'object') return null;
-			if (typeof element.closest !== 'function') return null;
-			return element.closest(OPEN_ROW_SELECTOR);
-		}
+		function sessionRowOf(...args) { return machines().sessionRowOf(...args); }
 
 		/** 会话行 → 会话 id(`data-row-key` 的后半段)。拿不到就 null:不猜、不补。 */
-		function sessionRowId(row) {
-			if (row === null || row === undefined || typeof row.getAttribute !== 'function') return null;
-			const key = row.getAttribute('data-row-key');
-			if (typeof key !== 'string' || key.startsWith(SESSION_ROW_PREFIX) === false) return null;
-			const id = key.slice(SESSION_ROW_PREFIX.length);
-			return id === '' ? null : id;
-		}
+		function sessionRowId(...args) { return machines().sessionRowId(...args); }
 
 		/** 这一行是不是"当前已选中":点它不会换会话,计时没有意义(还会把重新渲染记成一次打开)。 */
-		function sessionRowSelected(row) {
-			if (row === null || row === undefined || typeof row.getAttribute !== 'function') return false;
-			return row.getAttribute('aria-selected') === 'true';
-		}
+		function sessionRowSelected(...args) { return machines().sessionRowSelected(...args); }
 
 		/** 一个节点**自己**是不是正文容器;是就回它的会话 id(不是就 null)。 */
-		function openContentSession(node) {
-			if (node === null || typeof node !== 'object' || node.nodeType !== 1) return null;
-			if (typeof node.getAttribute !== 'function') return null;
-			if (node.getAttribute('data-conversation-content') === null) return null;
-			const id = node.getAttribute('data-conversation-session');
-			return typeof id === 'string' && id !== '' ? id : null;
-		}
+		function openContentSession(...args) { return machines().openContentSession(...args); }
 
 		/** 在**新增子树**里找目标会话的正文节点(不扫整个文档:大段落挂进来时这一步很便宜)。 */
 		function openContentWithin(node, sessionId) {
@@ -4527,35 +3255,13 @@ window.__ModuleLoader__.load({
 		 * 正文字符数 —— **只读长度,不读内容**:这是这一层唯一碰正文 DOM 的地方。
 		 * 读到的数进样本(`chars`);文本本身不缓存、不比较、不进包、不落盘。
 		 */
-		function openContentChars(node) {
-			if (node === null || typeof node !== 'object') return 0;
-			const text = node.textContent;
-			return typeof text === 'string' ? text.length : 0;
-		}
+		function openContentChars(...args) { return machines().openContentChars(...args); }
 
 		/** 一次等待的判定(纯函数):'done' / 'wait' / 'timeout'。 */
-		function openCostVerdict(facts, limits) {
-			const row = facts === null || typeof facts !== 'object' ? {} : facts;
-			const cap = limits === null || typeof limits !== 'object' ? {} : limits;
-			const elapsed = typeof row.elapsedMs === 'number' && Number.isFinite(row.elapsedMs) ? row.elapsedMs : 0;
-			const timeoutMs = typeof cap.timeoutMs === 'number' && cap.timeoutMs > 0 ? cap.timeoutMs : OPEN_TIMEOUT_MS;
-			// 超时先判:到了上限就不再把这一条算成样本(哪怕这一次恰好也达标),否则"等太久"会被
-			// 记成一次很慢的成功打开,把 p95 变成假的。
-			if (elapsed >= timeoutMs) return 'timeout';
-			const minChars = typeof cap.minChars === 'number' && cap.minChars > 0 ? cap.minChars : OPEN_MIN_CHARS;
-			const chars = typeof row.chars === 'number' && Number.isFinite(row.chars) ? row.chars : 0;
-			if (row.present === true && row.selected === true && chars >= minChars) return 'done';
-			return 'wait';
-		}
+		function openCostVerdict(...args) { return machines().openCostVerdict(...args); }
 
 		/** 环形缓冲:压一条样本,超过 max 就从头部淘汰(最近的淘汰最老的)。 */
-		function openCostPush(rows, sample, max) {
-			const list = Array.isArray(rows) ? rows : [];
-			list.push(sample);
-			const limit = typeof max === 'number' && max > 0 ? Math.floor(max) : OPEN_RING_MAX;
-			while (list.length > limit) list.shift();
-			return list;
-		}
+		function openCostPush(...args) { return machines().openCostPush(...args); }
 
 		/**
 		 * 取消一次等待时**下一个状态**(纯函数)。DOM 侧的 observer.disconnect / cancelAnimationFrame /
@@ -4563,62 +3269,18 @@ window.__ModuleLoader__.load({
 		 * pending / observer / raf / timer / poll 五个引用,并按原因记账。
 		 * 只有"真的有一次在等"才计数:没有 pending 的 stopped 不算一次丢掉的样本。
 		 */
-		function openCostAbandon(open, reason) {
-			const current = open === null || typeof open !== 'object' ? {} : open;
-			const had = current.pending !== null && current.pending !== undefined;
-			const label = typeof reason === 'string' && reason !== '' ? reason : 'canceled';
-			return {
-				...current,
-				ring: Array.isArray(current.ring) ? current.ring : [],
-				pending: null,
-				observer: null,
-				raf: 0,
-				timer: 0,
-				poll: 0,
-				listening: current.listening === true,
-				seq: typeof current.seq === 'number' ? current.seq : 0,
-				completed: typeof current.completed === 'number' ? current.completed : 0,
-				canceled: (typeof current.canceled === 'number' ? current.canceled : 0) + (had ? 1 : 0),
-				canceledLast: had ? label : (typeof current.canceledLast === 'string' ? current.canceledLast : ''),
-				last: current.last ?? null,
-			};
-		}
+		function openCostAbandon(...args) { return machines().openCostAbandon(...args); }
 
 		/** 聚合成环的分位(最近秩,与 percentile 同一口径)。没有样本时给 null,不拿 0 冒充。 */
-		function openCostStats(rows) {
-			const values = (Array.isArray(rows) ? rows : [])
-				.map((row) => (row === null || typeof row !== 'object' ? NaN : row.ms))
-				.filter((ms) => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
-				.sort((a, b) => a - b);
-			if (values.length === 0) return { n: 0, p50: null, p95: null };
-			return { n: values.length, p50: round1(percentile(values, 50)), p95: round1(percentile(values, 95)) };
-		}
+		function openCostStats(...args) { return machines().openCostStats(...args); }
 
 		/**
-		 * 事故包的 `context.openCost`(可选段)。**一条样本都没有就返回 null** —— 键不出现,
+		 * 事故包的 `evidence.openCost`(可选段)。**一条样本都没有就返回 null** —— 键不出现,
 		 * 不是空对象、不是 0。形状固定 `{ note, n, p50, p95, last }`,
 		 * `last` 只有 `{ ms, chars, warm, at }` 四个键:不带会话标题 / id / 哈希。
 		 * 口径写进 note 里(读包的人不必来看代码):单次读数、跨运行噪声、last 是时间上最近的一次。
 		 */
-		function openCostContext(open) {
-			const slice = open === null || typeof open !== 'object' ? {} : open;
-			const rows = Array.isArray(slice.ring) ? slice.ring : [];
-			const stats = openCostStats(rows);
-			if (stats.n === 0) return null;
-			const last = rows[rows.length - 1];
-			return {
-				note: '单次读数,不是回归证据:这是"点会话行 → 目标会话正文 ≥1200 字符且该行已选中"的端到端耗时(页面内直接观察 DOM;本版本没有打开/切换事件,也没有可用的路由)。同一次打开内它与 CDP 口径的差 ≤1 帧,但跨运行的中位本身就有 ±20~70ms 抖动 —— 可以和同机同版本的实验室曲线对照,别拿两次的差判回归。ring 只留最近 20 次;n 是样本数,p50/p95 是最近这 n 次的最近秩分位(n<20 时 p95 只是"看到过的下界");last 是**时间上最近**的一次(不是最差的)。chars 是正文字符数(**只读长度,不读内容**),warm 为真表示点击那一刻目标会话的正文节点已经在 DOM 里(切换,不是首次打开)。这一段是**导出时刻**的读数,不属于这条事故的窗口;不带会话标题 / ID / 哈希',
-				n: stats.n,
-				p50: stats.p50,
-				p95: stats.p95,
-				last: {
-					ms: round1(Math.max(0, Number(last.ms) || 0)),
-					chars: Math.max(0, Math.round(Number(last.chars) || 0)),
-					warm: last.warm === true,
-					at: typeof last.at === 'string' ? last.at : null,
-				},
-			};
-		}
+		function openCostContext(...args) { return machines().openCostContext(...args); }
 
 		/**
 		 * 面板那一行:`打开 4.2s` / `open 4.2s`。没有样本返回 null(不摆一个 0,也不摆"暂无")。
@@ -4886,10 +3548,12 @@ window.__ModuleLoader__.load({
 			if (toolsLoading === null) {
 				toolsLoading = require.async('./client.tools.js').then((module) => {
 					toolsApi = module.createToolsApi({
-						state, experiment, translate, PKG, bundleOp, measureWindow, sleep,
-						pickExperimentCandidates, experimentDelta, noiseFloor, significance, natives,
-						STEP_MS, BRACKET_MS, EXPERIMENT_IDLE_WAIT_MS, EXPERIMENT_LOAD_BURN_MS,
-						EXPERIMENT_LOAD_PERIOD_MS, IDLE_GAP_MS,
+						...services().collect,
+						...services().attribute,
+						...services().host,
+						...services().storage,
+						...services().view,
+						translate: (key) => translate(key),
 					});
 					return toolsApi;
 				}, (error) => {
@@ -4908,12 +3572,12 @@ window.__ModuleLoader__.load({
 
 		// 挂到 window:便于控制台/自动化取数,导出的 JSON 与 __perfHud.snapshot() 同源。
 		W.__perfHud = {
-			get enabled() { return state.render.on; },
+			get enabled() { return state === null ? false : state.render.on; },
 			snapshot,
 			export: exportJson,
 			table: pluginTable,
 			ring,
-			longTasks: state.render.longTasks,
+			get longTasks() { return state === null ? [] : state.render.longTasks; },
 			// 守夜层(见 §G):watch 给状态,incidents 给摘要(按严重度降序,索引 0 最差),
 			// incident(id 或索引)给完整事件包,capture 手动标记"刚刚卡了一下"。
 			watch: watchStatus,
@@ -4971,7 +3635,7 @@ window.__ModuleLoader__.load({
 				state.render.ltNames.clear();
 				state.render.ltLegs = { fiber: 0, subtree: 0, dom: 0, owner: 0, none: 0 };
 				state.render.recent.length = 0;
-				recentWrites.length = 0;
+				probe().recentWrites.length = 0;
 				state.render.lastTick = 0;
 				state.render.dom.series.length = 0;
 				state.render.heapSeries.length = 0;
@@ -5806,217 +4470,26 @@ window.__ModuleLoader__.load({
 			const [ready, setReady] = React.useState(false);
 			React.useEffect(() => {
 				let alive = true;
-				Promise.all([
-					loadI18n(),
-					loadModel(),
-					loadWatch(),
+				// 等 apply() 的 state → state-machine → 其余分片 + restore() 全部到位后再渲染,
+				// 保证首帧就是恢复后的折叠态 / 视图,而不是一闪而过的默认值。
+				bootPromise.then(() => Promise.all([
 					require.async('./client.pack.js'),
 					require.async('./client.ui.js'),
-				]).then(([, , modelApiReady, pack, ui]) => {
+				])).then(([pack, ui]) => {
 					packApi = pack;
 					uiApi = ui.createUi({
+						...services().collect,
+						...services().attribute,
+						...services().host,
+						...services().storage,
+						...services().view,
 						translate: (key) => translate(key),
-						detailGroupLabel,
-						EVIDENCE_MAX,
-				LS_UI,
-				MONO_FONT,
-				panelWidthFor,
-				pillCompact,
-				PICK_MIN_MS,
-				REPLAY_COLS,
-				ROOT_ID,
-				React,
-				S,
-				SPARK_COLORS,
-				SPARK_MAX_MS,
-				SPARK_REPLAY_HEIGHT,
-				TALLY_BUCKET_MS,
-				TALLY_MINUTES,
-				TALLY_TREND_LONG_MS,
-				TALLY_TREND_SHORT_MS,
-				TARGETS,
-				TOP_N,
-				W,
-				anyGroupOpen,
-				// 武装窗口:按钮动作 + 窗口长度(按钮上的秒数只能来自这一处常量)
-				ARMED_WINDOW_SECONDS,
-				armNow,
-				disarmArmed,
-				// 后台宿主采样:开关动作 + 状态行(设置页与开发者详情读同一份文案)
-				ambientStatusText,
-				setAmbient,
-				attrText,
-				barSegments,
-				blame,
-				bump,
-				bytesText,
-				storageReport,
-				causeCandidates,
-				causePlainLead,
-				captureReceiptText,
-				clearIncidentsNow,
-				clock,
-				collapseAll,
-				copyText,
-				crossSummary,
-				crossTable,
-				detailContext,
-				detailSummary,
-				diagMode,
-				displayKey,
-				domSummary,
-				eventEvidenceText,
-				eventValueText,
-				eventVerdictText,
-				eventWindowText,
-				evidenceFooter,
-				evidenceFooterTitle,
-				evidenceLine,
-				evidenceGroupLine,
-				evidenceName,
-				evidenceScope,
-				evidenceWhereText,
-				evidenceZeroText,
-				exportIncident,
-				exportJson,
-				exportPack,
-				frame,
-				frameArcs,
-				frameMixNow,
-				frameMixCountText,
-				frameMixRows,
-				frameRing,
-				group,
-				h,
-				healthIcon,
-				healthText,
-				healthVerdict,
-				heapRateText,
-				hitText,
-				hostEventsText,
-				hostFreshness,
-				hostLoopStateText,
-				hostSummary,
-				hostCpuProfileText,
-				hostCpuProfileTopText,
-				HOST_PROFILE_CHOICES,
-				startHostCpuProfile,
-				downloadHostCpuProfile,
-				hudDodge,
-				hudPosClamp,
-				hudPosMake,
-				hudPosMaxHeight,
-				HUD_POS_MIN_ROOM,
-				HUD_POS_PILL_ROOM,
-				saveHudPos,
-				incidentFrameHeadingText,
-				incidentFrameStep,
-				incidentLongTasksAt,
-				incidentSummaryText,
-				incidentVerdict,
-				incidentWallClock,
-				infraVerdict,
-				jsBreakdownText,
-				lastStallSubText,
-				latestIncident,
-				layoutDirty,
-				levelFrame,
-				levelUp,
-				linkRowText,
-				linkStats,
-				liveFrameHeadingText,
-				longTaskTally,
-				mb,
-				msPerSecText,
-				natives,
-				overviewLine1,
-				overviewLine2,
-				overviewTitle,
-				// 主界面「最近趋势」下面那一行:最近一次"打开 / 切换"耗时(没有样本返回 null)
-				openCostText,
-				packPreview,
-				pickAuto,
-				pickList,
-				pickStep,
-				pickedLoaf,
-				pluginTable,
-				provenanceText,
-				push,
-				rateText,
-				recordError,
-				recorderText,
-				renderErrorView,
-				HudBoundary,
-				replayCellTitle,
-				replayColumns,
-				replayScope,
-				replaySummaryText,
-				replayX,
-				resetLayout,
-				restTitleText,
-				restValueText,
-				revealIncident,
-				ring,
-				sceneChip,
-				secondsText,
-				selectIncident,
-				selectIncidentFrame,
-				selectedIncident,
-				setCauseOpen,
-				setDeep,
-				setDevTab,
-				setEnabled,
-				setIncidentScope,
-				setOnlyBad,
-				shellSummary,
-				longTaskLabel,
-				evidenceLocatable,
-				evidencePlace,
-				shellSourceOf,
-				ensureShellSource,
-				crossSingleText,
-				setTrendMs,
-				setView,
-				severityColor,
-				severityLevel,
-				severityText,
-				short,
-				showLiveMode,
-				sparkStrip,
-				// 30 天趋势(主界面「最近趋势」下面那一条)
-				historyStrip,
-				historyMetaText,
-				historySummary,
-				splitLegend,
-				state,
-				strengthText,
-				suspectLink,
-				tallyTitle,
-				tallyWindow,
-				techSummary,
-				toolsSummary,
-				trendRawText,
-				trendSummary,
-				trendText,
-				unattrText,
-				unexplainedFrame,
-				verdictColor,
-				watchFlagText,
-				watchPanelText,
-				watchRowText,
-				watchSelectedText,
-				whoRows,
-				windowScopeText,
-				worstLongTask,
-				worstSecond,
-				worstSecondText,
-				writeRows,
-			});
+					});
 				}, (error) => {
-					state.ui.errors.push({ at: Date.now(), where: 'ui-chunk', message: String(error) });
+					if (state !== null) state.ui.errors.push({ at: Date.now(), where: 'ui-chunk', message: String(error) });
 				}).catch((error) => {
 					// createUi / deps 对象里的错误也要落账:否则面板空白、errors 却是空的。
-					state.ui.errors.push({ at: Date.now(), where: 'ui-create', message: String(error) });
+					if (state !== null) state.ui.errors.push({ at: Date.now(), where: 'ui-create', message: String(error) });
 				}).then(() => {
 					if (alive) setReady(true);
 				});
@@ -6027,7 +4500,6 @@ window.__ModuleLoader__.load({
 
 		// ───────────────────────────────── 装配 ─────────────────────────────────
 		function apply(ctx) {
-			state.render.since = Date.now();
 			installStyle();
 			// remote face 只用于 bundle 读写(插件管理器同一条路);拿不到就退宿主路由。
 			try {
@@ -6042,8 +4514,8 @@ window.__ModuleLoader__.load({
 
 			// 页面隐藏/关闭前落盘,别丢最后 5 秒的样本。顺带记一条 A2 的跨会话基线:
 			// 会话结束时的分布只在这一次机会里拿得到(下次打开就是新会话了)。
-			const persist = () => { flush(true); saveSessionBaseline(); };
-			const persistIfHidden = () => { if (document.visibilityState === 'hidden') flush(true); };
+			const persist = () => { if (state === null) return; flush(true); saveSessionBaseline(); };
+			const persistIfHidden = () => { if (state !== null && document.visibilityState === 'hidden') flush(true); };
 			W.addEventListener('pagehide', persist);
 			W.addEventListener('visibilitychange', persistIfHidden);
 			ctx.effect(() => () => {
@@ -6051,8 +4523,12 @@ window.__ModuleLoader__.load({
 				W.removeEventListener('visibilitychange', persistIfHidden);
 			}, 'perf-hud: persist on hide');
 
-			// 顺序有依赖:词典要先注册(translate 晚绑定)、模型层在采集路径上、restore 会碰两者。
-			Promise.all([loadI18n(), loadModel(), loadWatch()]).then(() => {
+			// 顺序有真依赖:state 与状态机必须先到位 —— createProbe / createHost / services()
+			// 在构造时快照这两个对象;require.async 各 chunk 独立 <script async>,完成顺序不保证,
+			// 所以先串行等 state → machines,再并行拉其余分片。词典随后注册(translate 晚绑定)。
+			bootPromise = loadState().then(() => loadMachines()).then(() => Promise.all([loadProbe(), loadHost(), loadI18n(), loadModel(), loadWatch()])).then(() => {
+				host().setRemoteFace(remoteFace);
+				state.render.since = Date.now();
 				if (useLocale) {
 					try {
 						const disposers = [locale.register(NS, 'zh', DICT.zh), locale.register(NS, 'en', DICT.en)];
@@ -6067,8 +4543,12 @@ window.__ModuleLoader__.load({
 				}
 				restore();
 				if (state.render.want) start();
-			}, () => {});
-			ctx.effect(() => () => { stop(); }, 'perf-hud: instrumentation');
+			}, (error) => {
+				// 装载失败照实记账:不静默停在"没在采"的状态(loadModel/loadWatch 各自也会记一条)
+				console.error('perf-hud: 分片装载失败', error);
+				if (state !== null) state.ui.errors.push({ at: Date.now(), where: 'chunk-load', message: String(error) });
+			});
+			ctx.effect(() => () => { if (state !== null) stop(); }, 'perf-hud: instrumentation');
 
 			// 快捷键:可选注入 —— shortcuts 服务不在时插件照常工作,只是没有这个键。
 			// 走平台命令仲裁(而不是裸 keydown),这样输入框 / 终端 / 其它插件的绑定不会被抢。
@@ -6092,7 +4572,7 @@ window.__ModuleLoader__.load({
 					resolve: () => ({
 						status: 'handled',
 						run: () => {
-							if (typeof state.ui.toggleHud !== 'function') return;
+							if (state === null || typeof state.ui.toggleHud !== 'function') return;
 							state.ui.toggleHud();
 						},
 					}),

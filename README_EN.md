@@ -30,6 +30,7 @@ run version fails the gate.
 
 | DSH | Verified | Five real-page verifiers |
 |---|---|---|
+| `0.4.0-rc.1` | 2026-12-27 | all green (isolated profile) |
 | `0.3.0-rc.2` | 2026-12-14 | all green (isolated profile) |
 | `0.2.1-rc.3` | 2026-11-07 | all green |
 | `0.2.1-rc.1` | 2026-10-19 ~ 11-04 | all green |
@@ -88,9 +89,9 @@ Four things to remember about night watch (full details in [reading-panel](https
 
 None of these changes the default capture tier: the armed window and host background sampling are opt-in, the other three record automatically.
 
-**Armed window.** In stall detail (click a stall row on the main screen) press **Arm 60s**. For that window the client temporarily switches on deep record and precise attribution, and the host samples CPU in 10-second segments (up to 12); the next stall past the trigger line then carries `env.armed` and file and line, plus `incident.timeline[]` when the host is available. Timeout, Cancel, closing the HUD, or turning deep record off restores the tier you had before, and a reload leaves the window (the state lives in page memory only); a window with no stall adds no incident (host segments already collected stay in memory for the next export). Use the button, or `__perfHud.arm(60)` → `armed()` → `disarm()`. Without the host half the client still arms, and the row says "host sampling off".
+**Armed window.** In stall detail (click a stall row on the main screen) press **Arm 60s**. For that window the client temporarily switches on deep record and precise attribution, and the host samples CPU in 10-second segments (up to 12); the next stall past the trigger line then carries `env.armed` and file and line, plus `evidence.timeline[]` when the host is available. Timeout, Cancel, closing the HUD, or turning deep record off restores the tier you had before, and a reload leaves the window (the state lives in page memory only); a window with no stall adds no incident (host segments already collected stay in memory for the next export). Use the button, or `__perfHud.arm(60)` → `armed()` → `disarm()`. Without the host half the client still arms, and the row says "host sampling off".
 
-**30-day trend.** No switch: while the HUD is on, frames are aggregated per calendar day — active minutes, p50/p99, worst frame, streaming/idle seconds, incident count — kept for 30 days in `dsh-perf-hud:history:v1`, with no raw frames and no use of the 3MiB incident budget. The sparkline appears below "trend" on the main screen once there is at least one day (bar height = that day's p99, capped at 500ms; hover for the numbers). Use it as it runs, or read `__perfHud.history()` / `context.history` in a pack. Quantiles are histogram bucket upper edges — a rough reference, not a regression verdict.
+**30-day trend.** No switch: while the HUD is on, frames are aggregated per calendar day — active minutes, p50/p99, worst frame, streaming/idle seconds, incident count — kept for 30 days in `dsh-perf-hud:history:v1`, with no raw frames and no use of the 3MiB incident budget. The sparkline appears below "trend" on the main screen once there is at least one day (bar height = that day's p99, capped at 500ms; hover for the numbers). Use it as it runs, or read `__perfHud.history()` / `evidence.history` in a pack. Quantiles are histogram bucket upper edges — a rough reference, not a regression verdict.
 
 **Open / switch cost.** No switch: with the HUD on, clicking a session row that is not selected is timed until the transcript node is present, at least 1200 characters long, and the row is selected. The last 20 samples stay in memory only (a reload clears them), and one `open 1.4s` line appears under "trend" on the main screen. Only the character count is read — never the text, title, or session ID. Use it by clicking sessions as usual, or read `__perfHud.openCost()` for the ring, p50/p95 and the pending wait. Limits: clicks only (keyboard navigation is not timed), a 30s timeout, and single readings drift ±20–70ms between runs.
 
@@ -126,8 +127,8 @@ start with:
 1. **Read the scenario label first** (`streaming` / `idle Ns`) — every number is interpreted against it.
 2. **One severity definition**: `max(blocking, frame duration)` — judgement, ordering and labels share one function.
 3. **Every piece of evidence carries provenance**: measured / inferred / unknown. Inferences are never written as root causes.
-4. **Missing evidence is spelled out**: `context.missing` lines are `prefix: reason` (`precise:`, `loaf-pkg:`, …); the
-   prefix table is generated from `capabilityMissing()` into the [diagnosis Skill §2.6](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md).
+4. **Missing evidence is spelled out**: `context.missing` entries are `{ code, category, detail }` (`precise`, `loaf-pkg`, …); the
+   code table is generated from `capabilityMissing()` into the [diagnosis Skill §2.6](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md).
 5. **Live and historical are two contexts**, switched only in `detailContext()`; the detail header says which one you are in.
 6. **The kept list is ordered by severity** (index 0 = worst); "view this frame" switches to the historical context and
    everything is read from the pack — so cross-session incidents replay frame by frame.
@@ -151,7 +152,7 @@ the version policy; `tests/compat.mjs` proves packs from the previous schema ver
   Chat text, prompts, cookies, tokens and headers are never collected — **only the transcript character count is read**
   (the open / switch cost layer needs to know whether the transcript has arrived, so it reads `textContent.length` once;
   the text itself is never kept, and no other layer touches the transcript DOM). `context.redaction` states all three lists.
-- **One timeline for host + page**: run `__perfHud.cpuProfile(5)`, reproduce the stall, then export that incident — `incident.timeline[0].share.hostPct` gives the host share, with the raw `host.samples[]` / `frames[]` sequences alongside. Acceptance: `node tools/check-timeline.mjs`.
+- **One timeline for host + page**: run `__perfHud.cpuProfile(5)`, reproduce the stall, then export that incident — `evidence.timeline[0].share.hostPct` gives the host share, with the raw `host.samples[]` / `frames[]` sequences alongside. Acceptance: `node tools/check-timeline.mjs`.
 - **Read one incident**: `node tools/inspect-incident.mjs <file.json>`; **hand it to an AI**: send the `-ai.zip` — the
   bundled [diagnosis Skill](https://github.com/yanzhaohui1999/dsh-perf-hud/blob/main/skills/dsh-perf-diagnosis/SKILL.md) reads it by its field table and prefix table.
 
@@ -196,7 +197,7 @@ node tests/compat.mjs        # 17 assertions: a previous-schemaVersion pack fed 
 node tests/replay.mjs        # 9 assertions: the replay site re-derives the summary from frames and matches the pack
 node tools/render-smoke.mjs  # offline render smoke: six screens + "HUD off", no browser needed
 node tools/gen-prefix-table.mjs --check  # diagnosis Skill §2.6 prefix table in sync with capabilityMissing()
-# 943 assertions + one smoke run, no running DSH required; `npm test` runs them all
+# 954 assertions + one smoke run, no running DSH required; `npm test` runs them all
 ```
 
 Any change to rendering / `apply()` / `start()` also needs a **real-page** pass (`node tools/check-panel.mjs` at

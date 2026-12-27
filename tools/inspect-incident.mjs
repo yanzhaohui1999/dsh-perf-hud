@@ -321,7 +321,7 @@ console.log(`宿主       ${incident.host === null || incident.host === undefine
 // 静默跳过会让人把"没带"读成"没有缺口"(这正是切片最容易造成的误读)。
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const noneText = slice === true ? '(切片里没有这一栏 —— 不是"没有缺口")' : '(这份包没有给出这一栏)';
-const missingLines = listOf(context.missing);
+const missingLines = listOf(context.missing).map((item) => (typeof item === 'string' ? item : `${item.code}[${item.category}]:${item.detail}`));
 const addLines = listOf(context.howToAdd);
 const readLines = listOf(context.howToRead);
 console.log('这次**没有**拿到:');

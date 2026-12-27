@@ -1346,7 +1346,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 事故包的可选段 `incident.timeline[]`:把最近一次采到的宿主 CPU profile 与这条事故的
+		 * 事故包的可选段 `evidence.timeline[]`:把最近一次采到的宿主 CPU profile 与这条事故的
 		 * 帧环按**墙上时间**对齐,回答"这一段卡顿里宿主在忙多少"。
 		 *
 		 * 只在同时满足下面几条时产出(否则返回 null,**键不出现在包里** —— 这是可选字段的定义,
@@ -1501,7 +1501,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 宿主滚动采样到的段 → `incident.timeline[]`(可以**多段**)。
+		 * 宿主滚动采样到的段 → `evidence.timeline[]`(可以**多段**)。
 		 *
 		 * A4 的 `incidentTimeline()` 是对"一段 profile"的算法,这里只做选择与拼装:
 		 *   · 逐段调同一条 `incidentTimeline()`,与该事故窗口不重叠的段直接不产出(**不猜**);
@@ -1539,7 +1539,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 事故包的 `context.armed`(可选段):说明"这条事故是不是在武装窗口里采的",以及
+		 * 事故包的 `evidence.armed`(可选段):说明"这条事故是不是在武装窗口里采的",以及
 		 * 窗口本身的参数与宿主分段采样到了什么 —— 读包的人据此判断**插桩开销**。
 		 *
 		 * 只在两种情况下出现(否则返回 null,键不出现):
@@ -1581,13 +1581,13 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 事故包的 `context.hostSampling`(可选段,方向 2):后台低占空比滚动采样的**当前状态**。
+		 * 事故包的 `evidence.hostSampling`(可选段,方向 2):后台低占空比滚动采样的**当前状态**。
 		 *
 		 * 只在"用户开过这个开关"时出现(否则返回 null,键不出现):没开过的页面既没有数据、
 		 * 也不该在包里多一行"这里没采" —— 那是一句废话,不是证据。
 		 *
 		 * 口径必须自证:采样本身有开销,所以**默认关**;只有打开之后才有数据;它是宿主进程的
-		 * 采样,不是页面开销(与 `context.hostCpuProfile` 同一档);`profilesKept` 是本页面真的
+		 * 采样,不是页面开销(与 `evidence.hostCpuProfile` 同一档);`profilesKept` 是本页面真的
 		 * 取回并留在内存里的段数 —— 与 `collected`(宿主留着的段数)不一样时说明取回没跟上。
 		 */
 		function hostSamplingContext(enabled, receipt, segments) {
@@ -1639,7 +1639,7 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 事故包 / 整机导出件的 `context.hostCpuProfile`。**结构自定,但口径必须自证**:
+		 * 事故包 / 整机导出件的 `evidence.hostCpuProfile`。**结构自定,但口径必须自证**:
 		 * 字段含义与"这是宿主进程的抽样,不是页面开销"写在 `incidentReport().context.howToRead` 里。
 		 *
 		 * `state` 是**最近一次尝试**的结局(collected / running / failed / none);`meta` / `summary` /
@@ -1745,7 +1745,10 @@ window.__ModuleLoader__.load({
 			const frameCount = frameRing !== undefined && frameRing !== null && typeof frameRing.size === 'number' ? frameRing.size : 0;
 			const leaf = (capState, provenance, reason) => ({ state: capState, provenance: provenanceOf(provenance), reason: reason ?? '' });
 			return {
-				schema: 1,
+				schema: 2,
+				// 记录器自身开销随能力矩阵一起声明:读方不必另外去翻 evidence.recorder
+				// 才知道"这一档采到的证据贵不贵"。与 selfStats() 同一份读数,不另立口径。
+				selfCost: selfStats(),
 				renderer: {
 					frames: leaf(state.render.on === true ? 'on' : 'off', 'measured',
 						state.render.on === true ? `帧环 ${frameCount} 帧` : 'HUD 已关闭,帧环没有在采'),
@@ -1797,64 +1800,67 @@ window.__ModuleLoader__.load({
 			};
 		}
 		/**
-		 * 事故包里的缺失声明。**从能力矩阵推**(而不是手写一串 if),但保留每一行的
-		 * `前缀:` 形状与原有措辞 —— 线上/离线都靠前缀断言(见 tests/logic.mjs)。
+		 * 事故包里的缺失声明。**从能力矩阵推**(而不是手写一串 if),每条是结构化对象
+		 * `{ code, category, detail }`:`code` 给机器按类检索,`category` 取自五档枚举
+		 * (unsupported / disabled / not-observed / structural / incomplete),`detail` 是给人看的原文。
+		 * 旧的 `前缀:说明` 自由字符串在 schema 4 里取消 —— 人读与机器读不再共用一条管道。
 		 * `row` 为 null 时只给与这一条事故无关的整机级缺失。
 		 */
-		function capabilityMissing(row) {
-			const caps = capabilities();
+		function capabilityMissing(row, capsOverride) {
+			const gap = (code, category, detail) => ({ code, category, detail });
+			const caps = capsOverride ?? capabilities();
 			const missing = [];
 			const howToAdd = [];
 			const incident = row ?? null;
 			const summary = incident === null ? null : incident.summary ?? {};
 			const loaf = caps.renderer.loaf;
 			if (loaf.state !== 'on') {
-				missing.push(`loaf:脚本级归因(这一层唯一的"谁"的来源)—— ${state.watch.loafState}`);
+				missing.push(gap('loaf', loaf.state === 'unsupported' ? 'unsupported' : 'disabled', `脚本级归因(这一层唯一的"谁"的来源)—— ${state.watch.loafState}`));
 				howToAdd.push('LoAF 要 Chrome 123+ 且非 dsh-app:// 源;不满足时只能靠既有 longtask 明细与人工 trace');
 			} else if (incident !== null && summary.topScripts.length === 0) {
-				missing.push('loaf-scripts:这一帧没有脚本(<5ms 的脚本不上报;Mac/Windows 桌面端 dsh-app:// 上恒为空)');
+				missing.push(gap('loaf-scripts', 'not-observed', '这一帧没有脚本(<5ms 的脚本不上报;Mac/Windows 桌面端 dsh-app:// 上恒为空)'));
 			} else if (incident !== null && summary.pkgCoverage !== undefined && summary.pkgCoverage.resolved < summary.pkgCoverage.total) {
 				// 用完整分布(summary.pkgVia),不要只数 topScripts —— 否则会写出"2/11 没定到(not-plugin×1)"这种自相矛盾的话
 				const all = summary.pkgVia ?? {};
 				const unresolved = Object.entries(all).filter(([key]) => key !== 'url' && key !== 'section');
-				missing.push(`loaf-pkg:${summary.pkgCoverage.total - summary.pkgCoverage.resolved}/${summary.pkgCoverage.total} 条脚本没定到包名(${unresolved.map(([k, v]) => `${k}×${v}`).join(' · ') || '原因见 summary.pkgVia'})`);
+				missing.push(gap('loaf-pkg', 'incomplete', `${summary.pkgCoverage.total - summary.pkgCoverage.resolved}/${summary.pkgCoverage.total} 条脚本没定到包名(${unresolved.map(([k, v]) => `${k}×${v}`).join(' · ') || '原因见 summary.pkgVia'})`));
 			}
 			if (state.render.on === false) {
-				missing.push('instrumentation:四条腿的归因(没插桩就没有 DOM 写入与调度点包名)');
+				missing.push(gap('instrumentation', 'disabled', '四条腿的归因(没插桩就没有 DOM 写入与调度点包名)'));
 				howToAdd.push('打开 HUD(面板「开启」或 __perfHud.enable())');
 			}
 			if (incident !== null && incident.env.precise === false) {
-				missing.push('precise:合并批次里的单包名 —— 也包含 LoAF 脚本的 scripts[].pkg(需要精确归因,会拉那份 12MB 的 map)');
+				missing.push(gap('precise', 'disabled', '合并批次里的单包名 —— 也包含 LoAF 脚本的 scripts[].pkg(需要精确归因,会拉那份 12MB 的 map)'));
 				howToAdd.push('面板「深录」(它同时打开精确归因)或 __perfHud.setPrecise(true) —— 只能改善之后抓到的事故,这一条不会重放');
 			}
-			missing.push('devtools-trace:完整的 Chrome trace(页面内录不了)');
+			missing.push(gap('devtools-trace', 'structural', '完整的 Chrome trace(页面内录不了)'));
 			// A4:交互延迟采到了什么、没采到什么,一律照实写
 			if (caps.renderer.interactions.state !== 'on') {
-				missing.push(`interaction-timing:交互延迟(event timing)—— ${state.watch.eventState}`);
+				missing.push(gap('interaction-timing', caps.renderer.interactions.state === 'unsupported' ? 'unsupported' : 'disabled', `交互延迟(event timing)—— ${state.watch.eventState}`));
 				howToAdd.push('event timing 要 Chrome 96+;装不上时这一层给不出"点了多久才反应"');
 			} else if (incident !== null && summary.interactionsInWindow === 0) {
-				missing.push(`interaction-timing:这个窗口里没有 ≥${WATCH_EVENT_MS}ms 的交互(阈值以下的事件不记;长时间没有真人操作也会是 0)`);
+				missing.push(gap('interaction-timing', 'not-observed', `这个窗口里没有 ≥${WATCH_EVENT_MS}ms 的交互(阈值以下的事件不记;长时间没有真人操作也会是 0)`));
 				howToAdd.push('复现时真的点几下(≥100ms 的交互才会进环形缓冲),再导出');
 			}
 			if (state.watch.elementCount === 0) {
-				missing.push('element-timing:元素渲染时刻 —— element timing 只观察带 elementtiming 属性的元素,DSH 的 DOM 上没有这个属性,所以这一路恒为 0(照实记,不假装采到)');
+				missing.push(gap('element-timing', 'structural', '元素渲染时刻 —— element timing 只观察带 elementtiming 属性的元素,DSH 的 DOM 上没有这个属性,所以这一路恒为 0(照实记,不假装采到)'));
 			}
-			missing.push('interaction-breakdown:单次交互内部"输入延迟 / 处理 / 呈现"的拆分 —— 页面内没有 API,这里只有端到端时长与 processingStart/End');
+			missing.push(gap('interaction-breakdown', 'structural', '单次交互内部"输入延迟 / 处理 / 呈现"的拆分 —— 页面内没有 API,这里只有端到端时长与 processingStart/End'));
 			howToAdd.push('要拆交互的三段:DevTools → Performance 录制,Hover 到 Interactions 轨道上那一下,看 Input delay / Processing / Presentation');
 			howToAdd.push('DevTools → Performance → 录制(勾 include script source maps)→ Save trace → Perfetto 打开');
-			missing.push('compositor:帧时间到底花在合成 / 光栅 / GPU 的哪一段(这一层只看得到主线程侧)');
-			// 记录器自身开销**已经随包下发**(`context.recorder`,与整机导出件同一个结构),所以这里
+			missing.push(gap('compositor', 'structural', '帧时间到底花在合成 / 光栅 / GPU 的哪一段(这一层只看得到主线程侧)'));
+			// 记录器自身开销**已经随包下发**(`evidence.recorder`,与整机导出件同一个结构),所以这里
 			// 只有一种"缺":还没采到样本。旧口径「没带在这份事故包里」已不成立。
 			const recorder = selfStats();
 			if (recorder.samples === 0) {
-				missing.push('recorder-cost:记录器自身的开销**这一格是空的**(samples = 0:自计时只在 HUD 开启后每帧跑一次,现在还没采到;context.recorder 照实给 p99 / max / samples,不编数字)');
+				missing.push(gap('recorder-cost', 'incomplete', '记录器自身的开销**这一格是空的**(samples = 0:自计时只在 HUD 开启后每帧跑一次,现在还没采到;evidence.recorder 照实给 p99 / max / samples,不编数字)'));
 			}
-			missing.push('baseline:跨机器 / 跨浏览器的对照基线 —— context.sessionBaselines 只来自同一个浏览器 profile,而且只是粗参照');
+			missing.push(gap('baseline', 'structural', '跨机器 / 跨浏览器的对照基线 —— context.sessionBaselines 只来自同一个浏览器 profile,而且只是粗参照'));
 			if (incident === null || incident.host === null) {
-				missing.push('host:没有任何宿主快照(宿主半未加载或路由不可达)');
+				missing.push(gap('host', 'incomplete', '没有任何宿主快照(宿主半未加载或路由不可达)'));
 			}
 			// 宿主 CPU 采样:入口接线之后,缺的只可能是"这一段还没采"(采样按需、不自动跑)。
-			// 采到了就不再往 missing 里塞条目 —— 证据已经在 context.hostCpuProfile 里,
+			// 采到了就不再往 missing 里塞条目 —— 证据已经在 evidence.hostCpuProfile 里,
 			// 再写一条"没采到"就是假话(旧口径「未接线」已经还债,别再回来)。
 			const profileRecord = state.host.hostCpuProfile === null || state.host.hostCpuProfile === undefined ? {} : state.host.hostCpuProfile;
 			const profileSummary = cpuProfileSummary(profileRecord.profile === undefined ? null : profileRecord.profile);
@@ -1864,21 +1870,21 @@ window.__ModuleLoader__.load({
 					: profileRecord.phase === 'failed' && typeof profileRecord.error === 'string' && profileRecord.error !== ''
 						? `上次失败,宿主原文:${profileRecord.error}`
 						: '还没采过';
-				missing.push(`host-cpuprofile:宿主进程的 CPU 火焰图还没拿到(${why})—— 它是**按需**采的(采样本身有开销,不常开),不会自动出现在每份事故包里;要补就打开「宿主与链路 → 宿主 CPU 采样」点一下(或 __perfHud.cpuProfile(5)),采完这份包会带 context.hostCpuProfile`);
+				missing.push(gap('host-cpuprofile', 'incomplete', `宿主进程的 CPU 火焰图还没拿到(${why})—— 它是**按需**采的(采样本身有开销,不常开),不会自动出现在每份事故包里;要补就打开「宿主与链路 → 宿主 CPU 采样」点一下(或 __perfHud.cpuProfile(5)),采完这份包会带 evidence.hostCpuProfile`));
 			}
 			if (incident !== null && incident.host !== null) {
 				// 宿主快照(每 10 秒一次的事件循环读数)与 CPU 采样是两件事:前者也未必覆盖卡顿瞬间,
 				// 所以年龄这条一直要写清楚 —— 别让读的人把"那一格有数"当成"宿主没问题"。
-				missing.push(`host-snapshot:这份宿主快照是${incident.host.snapshotAgeMs >= 0 ? `事故前 ${incident.host.snapshotAgeMs}ms` : `事故**后** ${-incident.host.snapshotAgeMs}ms`}采的(每 10 秒一次),未必覆盖卡顿瞬间;别把它当"宿主没问题"的证据`);
+				missing.push(gap('host-snapshot', 'incomplete', `这份宿主快照是${incident.host.snapshotAgeMs >= 0 ? `事故前 ${incident.host.snapshotAgeMs}ms` : `事故**后** ${-incident.host.snapshotAgeMs}ms`}采的(每 10 秒一次),未必覆盖卡顿瞬间;别把它当"宿主没问题"的证据`));
 			}
 			if (incident !== null && incident.integrity?.captureComplete === false) {
 				const drop = incident.integrity;
-				missing.push(`window-integrity:这份现场不完整 —— LoAF 丢 ${drop.loafDropped} 条 / longtask 丢 ${drop.longTaskDropped} 条(${drop.reasons.join(' · ')})`);
+				missing.push(gap('window-integrity', 'incomplete', `这份现场不完整 —— LoAF 丢 ${drop.loafDropped} 条 / longtask 丢 ${drop.longTaskDropped} 条(${drop.reasons.join(' · ')})`));
 				howToAdd.push('窗口的事后补采不了:下次卡顿前不要清空 HUD,也不要在 13 秒窗口内刷新 / 触发 HMR;要完整证据只能等下一次');
 			}
 			howToAdd.push('零成本、当场可做:chrome://gpu 看是不是落到了软件渲染;DevTools → Rendering 打开 Frame Rendering Stats(FPS 表)与 Paint flashing —— 页面完全静止时帧率是否也上不去');
 			howToAdd.push('判定"主线程之外":Performance 面板录 5 秒,看 Main 轨道自身的忙碌时间是否远小于墙钟 —— 注意 blocking=0 / scripts 为空**不能**当证据(见上面的读取说明),要看 Main 轨道本身');
-			howToAdd.push('宿主火焰图:面板「宿主与链路 → 宿主 CPU 采样」点一下(或 __perfHud.cpuProfile(5)),采完这份包就会带 context.hostCpuProfile(汇总 + 自热 top);要逐帧看再点「下载 .cpuprofile」用 speedscope / Chrome DevTools 打开。想让它**在卡顿发生时已经存在**,改用卡顿详情里的「武装 N 秒」(或 __perfHud.arm()):窗口里宿主会每 10 秒分段采一段,事故包的重叠段会自动进 incident.timeline[]。等价的手动路径:带宿主 cookie(见 docs/verification.md)POST /api/dsh-perf-hud/host {op:"profileStart", seconds:5},再 POST {op:"profileGet"} 取回标准 .cpuprofile;退一步也可以 kill -USR1 <dsh web pid> → chrome://inspect → Performance → Record');
+			howToAdd.push('宿主火焰图:面板「宿主与链路 → 宿主 CPU 采样」点一下(或 __perfHud.cpuProfile(5)),采完这份包就会带 evidence.hostCpuProfile(汇总 + 自热 top);要逐帧看再点「下载 .cpuprofile」用 speedscope / Chrome DevTools 打开。想让它**在卡顿发生时已经存在**,改用卡顿详情里的「武装 N 秒」(或 __perfHud.arm()):窗口里宿主会每 10 秒分段采一段,事故包的重叠段会自动进 evidence.timeline[]。等价的手动路径:带宿主 cookie(见 docs/verification.md)POST /api/dsh-perf-hud/host {op:"profileStart", seconds:5},再 POST {op:"profileGet"} 取回标准 .cpuprofile;退一步也可以 kill -USR1 <dsh web pid> → chrome://inspect → Performance → Record');
 			return { missing, howToAdd, capabilities: caps };
 		}
 		/** 出处 / 线索强度的文字档位 —— 只给名字,颜色与排版由 UI 那一侧定。 */
@@ -2033,8 +2039,8 @@ window.__ModuleLoader__.load({
 			if (n >= 1024) return `${Math.round(n / 1024)}KiB`;
 			return `${Math.round(n)}B`;
 		}
-		function manifestFor(row, options) {
-			const caps = capabilities();
+		function manifestFor(row, options, capsOverride) {
+			const caps = capsOverride ?? capabilities();
 			const win = row === null || row === undefined ? null : row.window ?? null;
 			const raw = {
 				schemaVersion: PACK_SCHEMA_VERSION,
@@ -2076,10 +2082,10 @@ window.__ModuleLoader__.load({
 				notIncluded: [
 					'聊天正文与提示词(打开耗时那一层只读正文字符数、不读内容;其余层不碰正文 DOM,也不读提示词)',
 					'Cookie / Token / 请求头(只读 performance 观察器与自己的宿主路由回执)',
-					// 宿主 CPU 采样是**按需**的:采到的那一段在 incident.json 的 context.hostCpuProfile,
+					// 宿主 CPU 采样是**按需**的:采到的那一段在 incident.json 的 evidence.hostCpuProfile,
 					// 没采到时 capabilities.host.cpuProfile 与 context.missing 会写明原因 —— 所以这里
 					// 只能说"不常驻",不能说"这份包没有"(旧口径在接线之后就变成假话了)。
-					'常驻的宿主进程 CPU profile(采样按需触发、不常开;采到的那一段在 incident.json 的 context.hostCpuProfile 里,原始 .cpuprofile 单独下载)',
+					'常驻的宿主进程 CPU profile(采样按需触发、不常开;采到的那一段在 incident.json 的 evidence.hostCpuProfile 里,原始 .cpuprofile 单独下载)',
 				],
 				files: ['manifest.json', 'summary.md', 'incident.json', 'README.md'],
 			};
@@ -2087,31 +2093,49 @@ window.__ModuleLoader__.load({
 			safe.redaction = redactionReport(options);
 			return safe;
 		}
-		/** 摘要的固定形态:摘要 → 假设 → 缺失 → 下一步 → 元信息(产品计划 §4 要求的那六段)。 */
-		function diagnosticSummary(row, options) {
-			const t = translate;
+		/**
+		 * 诊断事实的**单一来源**:`summary.md` 的文字与 `incident.json` 的
+		 * `context.diagnosis` / `context.missing` / `evidence.capabilities` 都从这一个函数取 ——
+		 * 两份文件不再各拼各的,"面板/摘要说 A、导出件说 B"在结构上无处发生。
+		 */
+		function diagnosisOf(row, options, capsOverride) {
 			const opts = options ?? {};
-			const lines = [t('packSummaryTitle'), ''];
+			const t = translate;
 			const verdict = incidentVerdict(row);
 			const owner = incidentOwner(row);
+			const candidates = causeCandidates(row);
+			const gaps = capabilityMissing(row, capsOverride);
 			const win = row.window ?? {};
-			const span = typeof win.fromMs === 'number' && typeof win.toMs === 'number' ? round1(win.toMs - win.fromMs) : null;
-			lines.push(t('packSecSummary'));
-			lines.push(`- ${t('sevLabel')}:${severityValueText(row)}`);
-			// ⚠️ 摘要这一行**必须吃同一个 dropFreeText**:否则同一份包里 `incident.json` 把备注置空了、
+			const spanMs = typeof win.fromMs === 'number' && typeof win.toMs === 'number' ? round1(win.toMs - win.fromMs) : null;
+			// ⚠️ 备注必须吃同一个 dropFreeText:否则同一份包里 `incident.json` 把备注置空了、
 			// `summary.md` 还带着原文 —— 两份文件各说各话,而包里那份正是要交给 AI 的(实测踩过)。
 			// 保留那一支也要过 scrubParams:自由文本里粘贴的凭据同样不许原样出门。
 			const note = row.note === null || row.note === undefined ? '' : String(row.note);
 			const noteText = note === '' ? '' : (opts.dropFreeText === true ? ` · ${t('previewNotesDropped')}` : ` · ${redactPath(scrubParams(note))}`);
+			return {
+				verdict, owner, candidates, gaps, spanMs, noteText,
+				severityText: severityValueText(row),
+				verdictText: t(verdict === null ? 'verdictUnattributed'
+					: verdict.level === 'confirmed' ? 'verdictConfirmed'
+						: verdict.level === 'suspected' ? 'verdictSuspected' : 'verdictUnattributed'),
+			};
+		}
+		/** 摘要的固定形态:摘要 → 假设 → 缺失 → 下一步 → 元信息(产品计划 §4 要求的那六段)。 */
+		function diagnosticSummary(row, options, factsOverride) {
+			const t = translate;
+			const facts = factsOverride ?? diagnosisOf(row, options);
+			const { verdict, owner, candidates, gaps, spanMs, noteText, severityText, verdictText } = facts;
+			const lines = [t('packSummaryTitle'), ''];
+			lines.push(t('packSecSummary'));
+			lines.push(`- ${t('sevLabel')}:${severityText}`);
 			lines.push(`- ${t('worstEvent')}:${row.at}${noteText}`);
-			lines.push(`- ${t('evWindow')}:${span === null ? t('none') : `${Math.round(span)}ms`} · ${Array.isArray(row.frames) ? row.frames.length : 0}${t('framesUnit')}`);
+			lines.push(`- ${t('evWindow')}:${spanMs === null ? t('none') : `${Math.round(spanMs)}ms`} · ${Array.isArray(row.frames) ? row.frames.length : 0}${t('framesUnit')}`);
 			if (row.integrity?.captureComplete === false) {
 				lines.push(`- ${t('integrityIncomplete')}:LoAF ${row.integrity.loafDropped} · longtask ${row.integrity.longTaskDropped}(${row.integrity.reasons.join(' · ')})`);
 			}
-			lines.push(`- ${t('verdictLabel')}:${t(verdict.level === 'confirmed' ? 'verdictConfirmed' : verdict.level === 'suspected' ? 'verdictSuspected' : 'verdictUnattributed')}`);
+			lines.push(`- ${t('verdictLabel')}:${verdictText}`);
 			lines.push('');
 			// 假设
-			const candidates = causeCandidates(row);
 			lines.push(t('packSecCandidates'));
 			if (candidates.length === 0) {
 				lines.push(`- ${t('packNoCandidate')}`);
@@ -2125,9 +2149,8 @@ window.__ModuleLoader__.load({
 				});
 			}
 			// 缺失 / 下一步 / 元信息
-			const gaps = capabilityMissing(row);
 			lines.push(t('packSecMissing'));
-			for (const line of gaps.missing) lines.push(`- ${line}`);
+			for (const gap of gaps.missing) lines.push(`- ${typeof gap === 'string' ? gap : `${gap.code}:${gap.detail}`}`);
 			lines.push('');
 			lines.push(t('packSecNext'));
 			for (const line of gaps.howToAdd) lines.push(`- ${line}`);
@@ -2162,10 +2185,13 @@ window.__ModuleLoader__.load({
 			const row = pickIncident(id);
 			if (row === null || row === undefined) return null;
 			const opts = options ?? {};
-			const report = incidentReport(id, opts);
+			// 一次构建只算一份 capabilities / diagnosis:manifest / summary / incident 深比较必然一致
+			const caps = capabilities();
+			const facts = diagnosisOf(row, opts, caps);
+			const report = incidentReport(id, opts, facts);
 			const files = [
-				{ name: 'manifest.json', text: JSON.stringify(manifestFor(row, opts), null, 2) },
-				{ name: 'summary.md', text: diagnosticSummary(row, opts) },
+				{ name: 'manifest.json', text: JSON.stringify(manifestFor(row, opts, caps), null, 2) },
+				{ name: 'summary.md', text: diagnosticSummary(row, opts, facts) },
 				{ name: 'incident.json', text: JSON.stringify(report, null, 2) },
 				{ name: 'README.md', text: packReadme(opts) },
 			];
@@ -2513,13 +2539,15 @@ window.__ModuleLoader__.load({
 		 * 事故包(下载件 / 交给 AI 的那份)。`options.dropFreeText` 为真时把用户自己敲的
 		 * note 置空并标 `noteDropped` —— 诊断包走 true,本机调试导出走默认(false)。
 		 */
-		function incidentReport(id, options) {
+		function incidentReport(id, options, factsOverride) {
 			const incident = pickIncident(id);
 			if (incident === null || incident === undefined) return null;
-			// 缺失声明**由能力矩阵推**(唯一事实来源),不再手写一串 if —— 前缀仍是线上断言认的那几个
-			const gaps = capabilityMissing(incident);
-			const missing = gaps.missing;
-			const howToAdd = gaps.howToAdd;
+			// 诊断事实的单一来源:summary.md 与这份 incident.json 共吃同一份 facts(由 buildPack 计算),
+			// 结论 / 候选 / 缺失 / capabilities / 备注脱敏都不再各算各的。
+			const facts = factsOverride ?? diagnosisOf(incident, options);
+			const caps = facts.gaps.capabilities;
+			const missing = facts.gaps.missing;
+			const howToAdd = facts.gaps.howToAdd;
 			// A4:最近一次宿主 CPU 采样与这条事故的窗口重叠时,才把 `timeline[]` 放进包里。
 			// 没重叠 / 没采过 → 键不存在(可选字段的定义,不是"空数组"也不是"采到了但空")。
 			// 取段的优先级:**武装期 > 后台采样 > 手动采样**。
@@ -2539,14 +2567,15 @@ window.__ModuleLoader__.load({
 			// 后台宿主采样的状态(可选):没开过这个开关 → 键不出现(不是"开了但没采到")。
 			const hostSampling = hostSamplingContext(state.render.ambient, state.host.ambient, state.host.ambientProfiles);
 			// 打开 / 切换耗时也是**可选**段:页面里一条样本都没有 → 键不出现(不是空对象、不是 0)。
-			// 它是**导出时刻**的读数(与 context.recorder 同一条规矩),不属于这条事故的窗口 ——
+			// 它是**导出时刻**的读数(与 evidence.recorder 同一条规矩),不属于这条事故的窗口 ——
 			// 形状与口径由 openCostContext 一处给(面板 / 控制台 / 事故包读同一份 ring)。
 			const openCost = openCostContext(state.render.openCost);
 			const payload = {
 				plugin: PKG,
 				kind: 'perf-hud-incident',
-				schema: 3,                      // 3 = incident.integrity(窗口完整性);2 = URLs 抽表
+				schema: 4,                      // 4 = 结构化 missing + evidence{} 附件分组 + summary/incident 同源
 				exportedAt: new Date().toISOString(),
+				// 核心事实与口径:这条事故本身 + 怎么读 + 缺什么。所有可选证据附件都在 evidence{}。
 				context: {
 					page: location.href,
 					userAgent: navigator.userAgent,
@@ -2555,26 +2584,15 @@ window.__ModuleLoader__.load({
 					// 导出时刻的滚动 24h 计数(跨刷新)。它**不属于事故窗口** —— 用途是回答
 					// "最近是偶发还是变频繁了";scope / sessionCounters 里写明别当这一条的统计口径
 					tally: tallyReport(),
-					// 30 天趋势(日聚合,不存原始帧)—— 可选段,不升 schemaVersion;口径在 history.scope
-					history: historyReport(),
 					// A2:跨会话基线(只进导出件)。readonly 参照,别当回归判定
 					sessionBaselines: sessionBaselines(),
-					// 宿主进程的 CPU 采样(按需采到的最近一段)。**不是页面开销**,不能与帧时间相加;
-					// 字段含义 / 抽样口径见下面的 howToRead。
-					hostCpuProfile: hostCpuProfileContext(state.host.hostCpuProfile),
-					// 武装窗口(可选):这段事故是不是在窗口里采的、窗口参数、宿主分段采到了几段。
-					// 读包的人靠它判断"这份帧读数带着多少插桩开销"。
-					...(armed === null ? null : { armed }),
-					// 后台宿主采样(可选):开关 / 间隔 / 上次采到段 / 累计段数 / 让路与丢弃计数。
-					// 它是宿主进程的采样(与 hostCpuProfile 同一档),不是页面开销。
-					...(hostSampling === null ? null : { hostSampling }),
-					// 打开 / 切换耗时(可选):最近 OPEN_RING_MAX 次的 ring 聚合 + 最近一次。
-					// 只读正文字符数、不读正文,不带会话标题 / ID(见 howToRead 那一条)。
-					...(openCost === null ? null : { openCost }),
-					// 记录器自身开销:与整机导出件 `context.recorder` **同一个结构**(selfStats 给的
-					// p99 / max / samples),不另创一套。它是**导出时刻**的读数(与整机件同一时间基准);
-					// 事故那一刻的帧数据在 incident.frames / incident.summary 里,两者别混读。
-					recorder: selfStats(),
+					// 与 summary.md 同源的诊断事实:判定 / 归属 / 可能原因 / 脱敏后的备注
+					diagnosis: {
+						verdict: facts.verdict,
+						owner: facts.owner,
+						candidates: facts.candidates,
+						noteText: facts.noteText,
+					},
 					thresholds: {
 						triggerMs: WATCH_TRIGGER_MS, gapMs: WATCH_GAP_MS,
 						preMs: WATCH_PRE_MS, postMs: WATCH_POST_MS,
@@ -2584,6 +2602,7 @@ window.__ModuleLoader__.load({
 					missing,
 					howToAdd,
 					howToRead: [
+						'context.diagnosis 与 summary.md 是同一份事实(verdict / owner / candidates / noteText);context.missing 是结构化数组 { code, category, detail },category 五档:unsupported / disabled / not-observed / structural / incomplete。evidence{} 集中放可选证据附件,每一项的时间基准各自写明 —— 不要把导出时刻的读数当事故发生那一刻的读数',
 						'incident.env.utcOffsetMin 是采这份包时的本地时区偏移(分钟,UTC+8 = 480):把 at 加上它才是当时墙上钟的时间',
 						'incident.frames:窗口内每一帧(t 是 perf 毫秒,要靠 incident.env.perfOrigin 换成墙钟;ms 是帧间隔;gap:true 表示 rAF 被挂起,不是卡顿)。首帧晚于 window.fromMs 是正常的,但**差得多就说明这一段被挂起过**(实测有一份晚了 6.3 秒,因为中间有一次 22.7 秒的 rAF 挂起)—— 去看 frames[].gap',
 						'incident.loaf 与 incident.frames 是**同一信号的两个视图**(LoAF 的 t+dur 就落在某一帧上),不是两份独立证据:别相加,也别当互相印证',
@@ -2592,12 +2611,12 @@ window.__ModuleLoader__.load({
 						'incident.interactions 是窗口内 ≥100ms 的交互(event / element timing):`ms` 是端到端(到下一次渲染更新为止),`waitMs` 是事件发生到处理器真正开始的输入延迟、`handlerMs` 是处理器本身(两个都是推导值,原始字段 processingStart/End 也在);`isInteraction` 为真的才是 interactionId>0 的真交互,pointerover 那类被动事件也会进来。**这一层不承诺帧内拆分**(输入延迟 / 处理 / 呈现得去 DevTools 的 Interactions 轨道看);`type: "element"` 的条目只可能来自带 `elementtiming` 属性的元素,DSH 页面上恒为 0',
 						'incident.baseline 是**除这一段之外**整个帧环的分布(故意排除本窗口,否则"比会话最差还差"永远不成立)—— 拿它和 summary 比,才知道这一段是真的比平时差还是这台机器一直这样',
 						'context.sessionBaselines 是**跨会话**的帧分布(每个会话一条,最多 20 条;只进导出件,面板不显示)。它是**粗参照,不是回归判定**:会话之间的负载、视口、是否插桩都不同,帧数量级也能差一个数量级 —— 只看"这次是不是比平时差一个量级",别拿它下"变慢了"的结论',
-						'context.recorder 是**记录器自己**的 rAF 回调开销(p99 / max / samples;p99 与 max 是毫秒,`samples` 是**环内**样本数(≤600) —— 与 p99 同分母,不是累计回调次数);`phases` 另给 sampleTick / sampleDom / flush 三个常开定时器的分相读数。它回答"这一层记录器贵不贵",**不是页面开销**;它是导出时刻的读数,`samples = 0` 表示还没采到(HUD 没跑过一帧)',
-						'context.openCost(可选)是**打开 / 切换会话**的端到端耗时:起点是"capture click 落在会话行且该行不是当前选中行",终点是"目标会话正文节点出现 + 正文 ≥1200 字符 + 该行 aria-selected=true"三个事实同时成立。ring 只留最近 20 次,`n` 是样本数,`p50`/`p95` 是最近秩分位(`n<20` 时 p95 只是"看到过的下界"),`last` 是**时间上最近**的一次(不是最差的)。`chars` 只是正文字符数 —— **只读长度、不读内容**,会话标题 / ID / 哈希一个都不进包;`warm` 为真表示点击那一刻目标会话的正文节点已经在 DOM 里(切换而不是首次打开)。它是**导出时刻**的读数,不属于这条事故的窗口。⚠️ 口诀:单次读数是粗参照 —— 同一次打开内它与 CDP 口径差 ≤1 帧,但跨运行的中位本身有 ±20~70ms 抖动,别拿两次的差判回归',
-						'context.hostCpuProfile 是**宿主进程(Node)的 CPU 采样**,不是页面开销 —— 别把它和 incident.frames / incident.summary 的帧时间相加或互相印证:一个测的是宿主 Node 进程里谁在烧 CPU,一个测的是浏览器渲染帧里花在哪。`state` 是最近一次尝试的结局(collected / running / failed / none);`meta` / `summary` / `raw` 来自最近一次**成功**的采样,所以"这次失败"不会吞掉上一次的证据。`meta.seconds` 是宿主实测窗口、`meta.samples` 是采样点数、`meta.nodes` 是调用树节点数、`meta.pid` / `meta.nodeVersion` 说明采的是哪个进程,`collections` 是宿主进程累计采到过几次(跨页面,不是本页面点了几次)。采样是**按需**触发的,所以它不一定和这条事故同时:`collectedAt` 与 `incident.at` 一比就知道是事故前还是事故后采的;它只在内存里、不落盘 —— 刷新页面后这一段就没了(要留证据就当场导出)',
-						'context.hostCpuProfile.summary.topSelf 是**自热**排行:`selfMs` 只算"采样点落在该函数自身"的时间(不含子调用,子调用的时间记在子函数上),`share` = selfMs / sampledMs。它是**抽样**:1 秒约 200 个样本,某函数 1% ≈ 2 个样本 —— 份额低于约 5% 的行只能当"出现过",不能当结论。**第一个样本被跳过**并记进 `leadingMs`:它的 timeDelta 是"profile 起点 → 第一个样本"的间隔(真宿主实测 520~560ms,含 inspector 启用的时间),不是任何函数的 CPU 时间 —— 不跳过会把宿主 setup 的函数顶到榜首。`durationMs` 是 profile 自带跨度(≈ sampledMs + leadingMs),与 `meta.seconds`(宿主墙钟)可能差半秒左右,那半秒就是这段预滚;`sampledMs` 才是真正计入自热的毫秒。`fn` 为 (idle) / (program) 是 V8 的空闲 / 非 JS 采样点,不是插件代码',
-						'context.hostCpuProfile.raw 是标准 .cpuprofile(可被 speedscope / Chrome DevTools 直接打开),只在体积 ≤ 上限时随包;超限时 `raw = null`、`rawOmitted` 写明字节数与去哪拿(面板「宿主与链路 → 宿主 CPU 采样 → 下载 .cpuprofile」)。原始文件里的脚本路径按导出规则做了脱敏(/Users/<用户名> → ~,再加去协议与主机),所以对不上本机路径是正常的;`rawBytes` 是脱敏后的字节数。`summary.topSelf[].file` 同理(路径里的用户名是 ~)',
-						'context.hostCpuProfile.error 是最近一次失败时**宿主回来的原文**(成功时为空字符串),不要在缺失声明之外二次解读它;`requestedSeconds` 是这次请求的时长(已夹到 [0.1, 30]),不是采样实际长度 —— 实际长度看 meta.seconds',
+						'evidence.recorder 是**记录器自己**的 rAF 回调开销(p99 / max / samples;p99 与 max 是毫秒,`samples` 是**环内**样本数(≤600) —— 与 p99 同分母,不是累计回调次数);`phases` 另给 sampleTick / sampleDom / flush 三个常开定时器的分相读数。它回答"这一层记录器贵不贵",**不是页面开销**;它是导出时刻的读数,`samples = 0` 表示还没采到(HUD 没跑过一帧)',
+						'evidence.openCost(可选)是**打开 / 切换会话**的端到端耗时:起点是"capture click 落在会话行且该行不是当前选中行",终点是"目标会话正文节点出现 + 正文 ≥1200 字符 + 该行 aria-selected=true"三个事实同时成立。ring 只留最近 20 次,`n` 是样本数,`p50`/`p95` 是最近秩分位(`n<20` 时 p95 只是"看到过的下界"),`last` 是**时间上最近**的一次(不是最差的)。`chars` 只是正文字符数 —— **只读长度、不读内容**,会话标题 / ID / 哈希一个都不进包;`warm` 为真表示点击那一刻目标会话的正文节点已经在 DOM 里(切换而不是首次打开)。它是**导出时刻**的读数,不属于这条事故的窗口。⚠️ 口诀:单次读数是粗参照 —— 同一次打开内它与 CDP 口径差 ≤1 帧,但跨运行的中位本身有 ±20~70ms 抖动,别拿两次的差判回归',
+						'evidence.hostCpuProfile 是**宿主进程(Node)的 CPU 采样**,不是页面开销 —— 别把它和 incident.frames / incident.summary 的帧时间相加或互相印证:一个测的是宿主 Node 进程里谁在烧 CPU,一个测的是浏览器渲染帧里花在哪。`state` 是最近一次尝试的结局(collected / running / failed / none);`meta` / `summary` / `raw` 来自最近一次**成功**的采样,所以"这次失败"不会吞掉上一次的证据。`meta.seconds` 是宿主实测窗口、`meta.samples` 是采样点数、`meta.nodes` 是调用树节点数、`meta.pid` / `meta.nodeVersion` 说明采的是哪个进程,`collections` 是宿主进程累计采到过几次(跨页面,不是本页面点了几次)。采样是**按需**触发的,所以它不一定和这条事故同时:`collectedAt` 与 `incident.at` 一比就知道是事故前还是事故后采的;它只在内存里、不落盘 —— 刷新页面后这一段就没了(要留证据就当场导出)',
+						'evidence.hostCpuProfile.summary.topSelf 是**自热**排行:`selfMs` 只算"采样点落在该函数自身"的时间(不含子调用,子调用的时间记在子函数上),`share` = selfMs / sampledMs。它是**抽样**:1 秒约 200 个样本,某函数 1% ≈ 2 个样本 —— 份额低于约 5% 的行只能当"出现过",不能当结论。**第一个样本被跳过**并记进 `leadingMs`:它的 timeDelta 是"profile 起点 → 第一个样本"的间隔(真宿主实测 520~560ms,含 inspector 启用的时间),不是任何函数的 CPU 时间 —— 不跳过会把宿主 setup 的函数顶到榜首。`durationMs` 是 profile 自带跨度(≈ sampledMs + leadingMs),与 `meta.seconds`(宿主墙钟)可能差半秒左右,那半秒就是这段预滚;`sampledMs` 才是真正计入自热的毫秒。`fn` 为 (idle) / (program) 是 V8 的空闲 / 非 JS 采样点,不是插件代码',
+						'evidence.hostCpuProfile.raw 是标准 .cpuprofile(可被 speedscope / Chrome DevTools 直接打开),只在体积 ≤ 上限时随包;超限时 `raw = null`、`rawOmitted` 写明字节数与去哪拿(面板「宿主与链路 → 宿主 CPU 采样 → 下载 .cpuprofile」)。原始文件里的脚本路径按导出规则做了脱敏(/Users/<用户名> → ~,再加去协议与主机),所以对不上本机路径是正常的;`rawBytes` 是脱敏后的字节数。`summary.topSelf[].file` 同理(路径里的用户名是 ~)',
+						'evidence.hostCpuProfile.error 是最近一次失败时**宿主回来的原文**(成功时为空字符串),不要在缺失声明之外二次解读它;`requestedSeconds` 是这次请求的时长(已夹到 [0.1, 30]),不是采样实际长度 —— 实际长度看 meta.seconds',
 						'summary.worstFrameJs / suspectedThrottle:最差那一帧有没有 longtask / LoAF 与它重叠;若 none 且前后帧都健康(worstFrameNeighboursMs < 100),更像浏览器把 rAF 节流或挂起了一次,不是页面真忙了那么久',
 						'脚本的 URL 不在脚本里:incident.urls 是字符串表,scripts[].u 是它的下标(u=-1 表示没有 URL)—— 抽表是因为同一个 combo URL 会重复几十遍',
 						'scripts[].pkg 是这条脚本归属的包名(合并批里靠"字符位置 → 行号 → sourcemap 分段表"还原);pkg 为 null 时看 scripts[].pkgVia:url(单包 URL 直接读出来)/ section(分段表算出来)/ precise-off(精确归因没开)/ text-pending(脚本文本还在拉)/ not-plugin(宿主自己的 bundle)…',
@@ -2614,12 +2633,26 @@ window.__ModuleLoader__.load({
 						'context.watch.kept 按**严重度降序**,不是时间序;带 restored 的条目来自上一次会话(时间靠 env.perfOrigin 对齐),所以 id 与时间看起来会跳',
 						'context.watch.kept[].tier 说明这条是靠哪一档留下来的:worst = 全局最差那一档(前 10 条)、daily = 它那一天最差的一条(最多留最近 7 天)、recent = 最近 3 次(不看严重度)、both = 最差与当天最差两档都占。留存是**三档并集**,所以条数上限是 10 + 7 + 3 = 20 而不是 10 —— 单靠全局最差档时,"昨天下午那次卡"会被同一小时里的 10 次挤掉,而"刚才那一下"永远进不了榜',
 						'手动标记(`__perfHud.capture` / 面板「标记刚才」)的返回值分三态:settled 有 incident(已经切片,id / tier / 清单位置都在)、pending 表示已起了一次但后摇没到还没结算、coalesced 表示并进了正在等的那一次(本次备注没有单独留下)。面板回执读同一份返回值,不另猜',
-						'incident.timeline[] 是**可选**的:只有"宿主那一段 profile"与这条事故的窗口有交集时才出现,一个 profile 一段(不是每帧一条)。来源看段上的标记:`armed: true`(`timeline[].armed`)= 武装窗口里采的,`mode: "ambient"`(`timeline[].mode`)= 后台低占空比滚动采样采的,两个标记都没有 = 手动采的那一份。取段优先级 武装 > 后台 > 手动;一条都不重叠时整个键不出现(不猜)。`fromMs/toMs` 是对齐后的区间(perf 毫秒,与 incident.frames 同一坐标系),`profile.startedAt/endedAt` 是宿主的 Date.now 锚点,`alignment.errorMs` 是两端锚点跨度差(对齐不确定度的估计,不是保证)。`stall` 是这条事故**最差那一帧**的区间;`share.hostMs/hostPct` 只算这一段,`pageMs/pagePct` 是剩余部分(**不等于页面 JS 全忙**;宿主空闲、profile 没采到的部分都在里面),`coveragePct < 100` 时 hostPct 是下界。`host.samples[]` 与 `frames[]` 是两段原始序列:`host.samples[]` 每条是 [t-ms, t] 的宿主采样(三档 js / native / idle),`frames[]` 每帧带对齐后的宿主毫秒 —— 拿到包的人可以自己重算占比,不用信一个孤立的百分比。宿主序列超过上限时按"卡顿内的优先"截断并写 `omitted`。后台段(`mode: "ambient"`)每段**只覆盖很短的一段**(默认 1 秒),而且段与段隔着几分钟:所以它常常只盖住事故窗口的一角,`shareOmitted` 说"覆盖不足"是正常的,别读成"宿主不忙"。⚠️ 对齐靠两侧的 Date.now / performance.timeOrigin:同一台机器上是同一时钟,跨机器访问(DSH 在 Mac、浏览器在 Windows)时仍有系统时钟偏差,这条轴不承诺跨机器误差 ≤1 帧',
-						'context.hostSampling(可选)是**后台宿主采样**的开关状态:默认关,只有用户打开之后才会有数据 —— 采样本身有开销(宿主进程里的 V8 CPU profile),所以它不默认开。`enabled` 是宿主侧此刻是否在采,`switchOn` 是用户开关的位置(两者不一致说明宿主侧没起来或被租约停了);`intervalSeconds` / `segmentSeconds` / `keep` 是宿主那一份常量(客户端一个都不复制),`lastAt` 是最近一段采完的墙钟时间,`total` 是累计采到过几段(不因淘汰回退)、`collected` 是宿主内存里还留着的段数,`profilesKept` 是本页面真的取回并留在内存里的段数(比 `collected` 小 = 取回没跟上,不是没采到)。`skipped` / `yielded` 是后台给手动 / 武装让路的次数与在飞段被顶掉的次数 —— 后台是三者里最低的一档,让路是设计,不是故障。⚠️ 它测的是**宿主进程**,不是页面开销:别和 incident.frames / summary 的帧时间相加',
-						'incident.env.armed 为 true(只有为真时才出现这个键)表示这条事故是在一次「武装窗口」里采到的:那段时间里客户端临时装了深录插桩 + 精确归因,宿主同时分段滚动采 CPU profile —— 这段帧读数**带着插桩开销**,别直接和默认档的事故比。context.armed 是导出时刻的窗口状态(窗口 / 段长 / 段数 / 是否还开着 / 还原原因 / 宿主错误原文);刷新之后读回的事故仍然带着 env.armed,但本页面已经不知道那个窗口了,所以 context.armed.state 会写 not-observed',
+						'evidence.timeline[] 是**可选**的:只有"宿主那一段 profile"与这条事故的窗口有交集时才出现,一个 profile 一段(不是每帧一条)。来源看段上的标记:`armed: true`(`timeline[].armed`)= 武装窗口里采的,`mode: "ambient"`(`timeline[].mode`)= 后台低占空比滚动采样采的,两个标记都没有 = 手动采的那一份。取段优先级 武装 > 后台 > 手动;一条都不重叠时整个键不出现(不猜)。`fromMs/toMs` 是对齐后的区间(perf 毫秒,与 incident.frames 同一坐标系),`profile.startedAt/endedAt` 是宿主的 Date.now 锚点,`alignment.errorMs` 是两端锚点跨度差(对齐不确定度的估计,不是保证)。`stall` 是这条事故**最差那一帧**的区间;`share.hostMs/hostPct` 只算这一段,`pageMs/pagePct` 是剩余部分(**不等于页面 JS 全忙**;宿主空闲、profile 没采到的部分都在里面),`coveragePct < 100` 时 hostPct 是下界。`host.samples[]` 与 `frames[]` 是两段原始序列:`host.samples[]` 每条是 [t-ms, t] 的宿主采样(三档 js / native / idle),`frames[]` 每帧带对齐后的宿主毫秒 —— 拿到包的人可以自己重算占比,不用信一个孤立的百分比。宿主序列超过上限时按"卡顿内的优先"截断并写 `omitted`。后台段(`mode: "ambient"`)每段**只覆盖很短的一段**(默认 1 秒),而且段与段隔着几分钟:所以它常常只盖住事故窗口的一角,`shareOmitted` 说"覆盖不足"是正常的,别读成"宿主不忙"。⚠️ 对齐靠两侧的 Date.now / performance.timeOrigin:同一台机器上是同一时钟,跨机器访问(DSH 在 Mac、浏览器在 Windows)时仍有系统时钟偏差,这条轴不承诺跨机器误差 ≤1 帧',
+						'evidence.hostSampling(可选)是**后台宿主采样**的开关状态:默认关,只有用户打开之后才会有数据 —— 采样本身有开销(宿主进程里的 V8 CPU profile),所以它不默认开。`enabled` 是宿主侧此刻是否在采,`switchOn` 是用户开关的位置(两者不一致说明宿主侧没起来或被租约停了);`intervalSeconds` / `segmentSeconds` / `keep` 是宿主那一份常量(客户端一个都不复制),`lastAt` 是最近一段采完的墙钟时间,`total` 是累计采到过几段(不因淘汰回退)、`collected` 是宿主内存里还留着的段数,`profilesKept` 是本页面真的取回并留在内存里的段数(比 `collected` 小 = 取回没跟上,不是没采到)。`skipped` / `yielded` 是后台给手动 / 武装让路的次数与在飞段被顶掉的次数 —— 后台是三者里最低的一档,让路是设计,不是故障。⚠️ 它测的是**宿主进程**,不是页面开销:别和 incident.frames / summary 的帧时间相加',
+						'incident.env.armed 为 true(只有为真时才出现这个键)表示这条事故是在一次「武装窗口」里采到的:那段时间里客户端临时装了深录插桩 + 精确归因,宿主同时分段滚动采 CPU profile —— 这段帧读数**带着插桩开销**,别直接和默认档的事故比。evidence.armed 是导出时刻的窗口状态(窗口 / 段长 / 段数 / 是否还开着 / 还原原因 / 宿主错误原文);刷新之后读回的事故仍然带着 env.armed,但本页面已经不知道那个窗口了,所以 evidence.armed.state 会写 not-observed',
 					],
 				},
-				incident: timeline === null ? incident : { ...incident, timeline },
+				// 可选证据附件集中在这一层,与上面核心事实分开:
+				// 能力矩阵(与 manifest.capabilities 同一份)、记录器自计时、30 天趋势、
+				// 宿主 CPU profile、武装 / 后台采样状态、打开耗时、宿主↔客户端同一时间轴。
+				evidence: {
+					scope: '可选证据附件,各自的时间基准见字段说明;除 timeline 外均为导出时刻的读数,不属于这条事故的窗口',
+					capabilities: caps,
+					recorder: selfStats(),
+					history: historyReport(),
+					hostCpuProfile: hostCpuProfileContext(state.host.hostCpuProfile),
+					...(armed === null ? null : { armed }),
+					...(hostSampling === null ? null : { hostSampling }),
+					...(openCost === null ? null : { openCost }),
+					...(timeline === null ? null : { timeline }),
+				},
+				incident,
 			};
 			const safe = redactExport(payload, options);
 			safe.context.redaction = redactionReport(options);

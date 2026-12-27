@@ -223,11 +223,23 @@ function readPack(files) {
 	const manifest = JSON.parse(need('manifest.json'))
 	const report = JSON.parse(need('incident.json'))
 
+	// schema 4 新增的必需键:老包(<4)按"这一栏没写"读,不能当坏包(§7.2 第二步)
+	const V4_INCIDENT_KEYS = new Set(['evidence'])
+	const V4_CONTEXT_KEYS = new Set(['diagnosis'])
+	const currentIncident = report.schema === packSchema.version('incident.json')
+	const incidentRequired = packSchema.required('incident.json').filter((key) => currentIncident || V4_INCIDENT_KEYS.has(key) === false)
+	const contextRequired = packSchema.required('context').filter((key) => currentIncident || V4_CONTEXT_KEYS.has(key) === false)
 	const missing = []
 	for (const key of packSchema.required('manifest.json')) if (has(manifest, key) === false) missing.push(`manifest.json.${key}`)
 	if (isObject(manifest.incident) === false) missing.push('manifest.json.incident(不是对象)')
 	else for (const key of packSchema.required('manifest.incident')) if (has(manifest.incident, key) === false) missing.push(`manifest.json.incident.${key}`)
-	for (const key of packSchema.required('incident.json')) if (has(report, key) === false) missing.push(`incident.json.${key}`)
+	for (const key of incidentRequired) if (has(report, key) === false) missing.push(`incident.json.${key}`)
+	if (isObject(report.context) === false) missing.push('incident.json.context(不是对象)')
+	else for (const key of contextRequired) if (has(report.context, key) === false) missing.push(`incident.json.context.${key}`)
+	if (isObject(report.evidence) === false && currentIncident) missing.push('incident.json.evidence(不是对象)')
+	else if (isObject(report.evidence)) {
+		for (const key of packSchema.required('evidence')) if (has(report.evidence, key) === false) missing.push(`incident.json.evidence.${key}`)
+	}
 	if (isObject(report.incident) === false) missing.push('incident.json.incident(不是对象)')
 	else for (const key of packSchema.required('incident')) if (has(report.incident, key) === false) missing.push(`incident.json.incident.${key}`)
 	if (missing.length > 0) throw new Error(`不是一份完整的包,缺必需键:${missing.join(', ')}`)
@@ -308,7 +320,7 @@ check('上一版包:读出的摘要与包内 summary 字段一致(帧数 / p99 /
 // ───────────────────────── ③ 能力矩阵 ─────────────────────────
 check('上一版包:能力矩阵的叶子集合与 docs/pack-schema.md 的清单一致',
 	[readDeclared.capability.leaves, readDeclared.capability.unobserved],
-	[packSchema.required('capabilities').filter((key) => key !== 'schema').sort(), packSchema.required('capabilities.unobserved').slice().sort()])
+	[packSchema.required('capabilities').filter((key) => key !== 'schema' && key !== 'selfCost').sort(), packSchema.required('capabilities.unobserved').slice().sort()])
 check('上一版包:每个叶子仍然是 {state, provenance, reason},state 在四值域内、provenance 在三档内',
 	[readDeclared.capability.invalid, readDeclared.capability.provenance],
 	[[], ['inferred', 'measured', 'unknown']])
@@ -350,7 +362,7 @@ try {
 	])
 	check('未知版本:不拒绝,但把版本差说出来(versionGap),能力矩阵与摘要照样读得出来',
 		[readNewer.versionGap, readNewer.capability.leaves.length, readNewer.summary.frames, readNewer.ignoredUnknownKeys.includes('futureField')],
-		[{ manifest: true, incident: true, any: true }, packSchema.required('capabilities').filter((key) => key !== 'schema').length, row.summary.frames, true])
+		[{ manifest: true, incident: true, any: true }, packSchema.required('capabilities').filter((key) => key !== 'schema' && key !== 'selfCost').length, row.summary.frames, true])
 
 	// ───────── ⑤ 反例:故意删一个顶层键,必须红 ─────────
 	const brokenManifest = JSON.parse(JSON.stringify(previousManifest))
@@ -397,7 +409,7 @@ if (realPack !== null) {
 		[real.summary.frames, real.summary.frames === row.summary.frames, real.summary.p99, real.summary.p99 === row.summary.p99,
 			real.summary.worstFrameMs, real.capability.leaves.length, real.capability.unobserved.length, real.capability.invalid],
 		[row.summary.frames, true, row.summary.p99, true, row.summary.worstFrameMs,
-			packSchema.required('capabilities').filter((key) => key !== 'schema').length, 5, []])
+			packSchema.required('capabilities').filter((key) => key !== 'schema' && key !== 'selfCost').length, 5, []])
 	// 0.9.0 的 manifest 还带着 `dshVersion`(1.0 已删)—— 读方必须当未知键忽略,不影响判断
 	check('真 0.9.0 导出包:已删的 dshVersion 被当作未知键忽略(不参与摘要 / 能力矩阵判断)',
 		[real.ignoredUnknownKeys, Object.prototype.hasOwnProperty.call(real.manifest, 'dshVersion')],
@@ -421,6 +433,55 @@ if (realPack !== null) {
 	} finally {
 		rmSync(realTemp, { recursive: true, force: true })
 	}
+}
+
+// ───────────────────────── ⑥ schema 4 结构化 missing 的读方兼容 ─────────────────────────
+// 真 0.9.0 包升级到 schema 4 形状:missing 字符串 → {code, category, detail},新增 evidence{},
+// 验证真发货的 CLI 同时读得懂新结构(人读输出里仍带 `code[category]:detail`)。
+if (realPack !== null) {
+	const v4 = JSON.parse(realPack.files[2].text)
+	v4.schema = 4
+	v4.context.missing = v4.context.missing.map((line) => {
+		const at = line.indexOf(':')
+		return { code: line.slice(0, at), category: 'structural', detail: line.slice(at + 1) }
+	})
+	v4.context.diagnosis = { verdict: null, owner: null, candidates: [], noteText: '' }
+	v4.evidence = {
+		scope: '升级夹具',
+		capabilities: realPack.read.manifest.capabilities,
+		recorder: { p99: 0.2, max: 0.3, samples: 10, phases: {} },
+		history: { days: 0, daysWithData: 0, rows: [] },
+		hostCpuProfile: { state: 'none' },
+	}
+	const v4Temp = mkdtempSync(join(tmpdir(), 'dsh-perf-hud-v4-'))
+	try {
+		const path = join(v4Temp, 'incident.json')
+		writeFileSync(path, JSON.stringify(v4, null, 2))
+		const out = spawnSync(process.execPath, [join(ROOT, 'tools/inspect-incident.mjs'), path], { encoding: 'utf8' })
+		const text = out.stdout ?? ''
+		check('schema 4 结构化 missing:tools/inspect-incident.mjs 退出 0,输出 code[category]:detail',
+			[out.status, /schema 4/.test(text), text.includes('precise[structural]:'), text.includes(`${row.summary.frames} 帧`)],
+			[0, true, true, true])
+	} finally {
+		rmSync(v4Temp, { recursive: true, force: true })
+	}
+	const v4Manifest = { ...realPack.read.manifest, schemaVersion: packSchema.version('manifest.json') }
+	const v4Files = () => [
+		{ name: 'manifest.json', text: JSON.stringify(v4Manifest, null, 2) },
+		{ name: 'incident.json', text: JSON.stringify(v4, null, 2) },
+	]
+	const rejectV4 = (mutate) => {
+		const copy = JSON.parse(JSON.stringify(v4))
+		mutate(copy)
+		try { readPack([{ name: 'manifest.json', text: JSON.stringify(v4Manifest) }, { name: 'incident.json', text: JSON.stringify(copy) }]); return null }
+		catch (error) { return error instanceof Error ? error.message : String(error) }
+	}
+	check('schema 4:readPack 接受完整 v4 包;缺 evidence / context.diagnosis / evidence.capabilities 必须拒绝',
+		[readPack(v4Files()).report.schema,
+			/incident\.json\.evidence\(不是对象\)/.test(rejectV4((c) => { delete c.evidence }) ?? ''),
+			/incident\.json\.context\.diagnosis/.test(rejectV4((c) => { delete c.context.diagnosis }) ?? ''),
+			/incident\.json\.evidence\.capabilities/.test(rejectV4((c) => { delete c.evidence.capabilities }) ?? '')],
+		[4, true, true, true])
 }
 
 // 一条命令跑完;`ok` 前缀行数与 ci.yml / release.yml 的「断言总数」门禁同一口径

@@ -10,9 +10,9 @@
 
 | 文件 / 接口 | 版本字段 | 现为 | 升它的条件 |
 |---|---|---|---|
-| `manifest.json` | `schemaVersion` | **2** | manifest 这一份的键有破坏性变更 |
-| `incident.json` | `schema` | **3** | incident 这一份的键有破坏性变更 |
-| `capabilities()`(在 manifest 内) | `schema` | **1** | 叶子路径或 `state` 取值域有破坏性变更 |
+| `manifest.json` | `schemaVersion` | **3** | manifest 这一份的键有破坏性变更 |
+| `incident.json` | `schema` | **4** | incident 这一份的键有破坏性变更 |
+| `capabilities()`(在 manifest 内,也在 `evidence` 内) | `schema` | **2** | 叶子路径或 `state` 取值域有破坏性变更 |
 
 三个号**互相独立**:`incident.json` 加一个可选字段不会动 `manifest.schemaVersion`。包里同时带着它们,读方按自己读的那一份去比。
 
@@ -33,13 +33,13 @@
 
 ---
 
-## 2. `manifest.json`(schemaVersion 2)
+## 2. `manifest.json`(schemaVersion 3)
 
 包的入口:这份包怎么读、缺什么、里面的四份文件叫什么。
 
 ### 2.1 顶层
 
-```schema manifest.json v2 required
+```schema manifest.json v3 required
 schemaVersion
 kind
 plugin
@@ -58,7 +58,7 @@ files
 redaction
 ```
 
-```schema manifest.json v2 optional
+```schema manifest.json v3 optional
 complete
 ```
 
@@ -69,7 +69,7 @@ complete
 
 ### 2.2 `manifest.incident`
 
-```schema manifest.incident v2 required
+```schema manifest.incident v3 required
 id
 at
 cause
@@ -80,7 +80,7 @@ longTasks
 interactions
 ```
 
-```schema manifest.incident v2 optional
+```schema manifest.incident v3 optional
 integrity
 ```
 
@@ -88,7 +88,7 @@ integrity
 
 ### 2.3 `manifest.platform` / `range` / `redaction`
 
-```schema manifest.platform v2 required
+```schema manifest.platform v3 required
 page
 userAgent
 viewport
@@ -97,14 +97,14 @@ hardwareConcurrency
 utcOffsetMin
 ```
 
-```schema manifest.range v2 required
+```schema manifest.range v3 required
 from
 to
 preMs
 postMs
 ```
 
-```schema manifest.redaction v2 required
+```schema manifest.redaction v3 required
 rule
 applied
 kept
@@ -123,24 +123,25 @@ freeText
 
 ---
 
-## 3. `incident.json`(schema 3)
+## 3. `incident.json`(schema 4)
 
 ### 3.1 顶层
 
-```schema incident.json v3 required
+```schema incident.json v4 required
 plugin
 kind
 schema
 exportedAt
 context
+evidence
 incident
 ```
 
-`kind` 固定 `perf-hud-incident`;`incident` 是一条事故的完整对象(§3.3)。
+`kind` 固定 `perf-hud-incident`;`context` 是核心事实与口径(§3.2),`evidence` 是可选证据附件(§3.2.1),`incident` 是一条事故的完整对象(§3.3)。
 
 ### 3.2 `context`
 
-```schema context v3 required
+```schema context v4 required
 page
 userAgent
 scenario
@@ -152,28 +153,44 @@ missing
 howToAdd
 howToRead
 redaction
+diagnosis
 ```
 
-```schema context v3 optional
-hostCpuProfile
-recorder
-armed
-history
-openCost
-hostSampling
-```
-
-- `missing` 是**字符串数组**,每行大多形如 `前缀:说明`,前缀表见 §5。**缺键 != 没有缺口**:老包没有 `missing` 就是"这份没写",不许读成"齐了"。
-- `hostCpuProfile` / `recorder` 是 0.9.0 后才加的可选段 —— **没有它们不升版本**,读方按"这一栏没采"读。
-- `history` 是 30 天趋势的日聚合(方向 5,1.1 之后):**每天一条,不存原始帧**,只保留最近 30 个日历日;`rows[]` 每项给 `day` / `activeMinutes` / `frames` / `p50Ms` / `p99Ms` / `worstMs` / `streamingSeconds` / `idleSeconds` / `incidents`,`daysWithData` 是其中真有样本的天数。**p50 / p99 由固定直方图桶估出、报的是桶的上沿**(例如 p99 落在 100–200ms 档就报 200ms),所以它是**粗参照,不是回归判定**;样本少或场景混杂的日子不能直接比。老包没有这一栏 = 没写,不是"没有卡顿"。它**不改变** `summary` / `baseline` 的语义,也不占事故留存那份 3MiB 配额(本地键 `dsh-perf-hud:history:v1`)。
-- `armed` 是 1.1 加的可选段:导出时刻「武装窗口」的状态(窗口秒数 / 段长 / 宿主段数 / 是否还开着 / 还原原因 / 宿主错误原文),以及这条事故是否在窗口里采的。**只在开过窗口、或这条事故带 `incident.env.armed` 时出现**;没有它 = 这个页面这次没武装过,不是"武装了但没采到"。形状见 §3.7 下面的说明。
-- `openCost` 是 1.1 加的可选段:页面里量到过「打开 / 切换会话」耗时才有,形状见 §3.9。**没有它 = 这个页面这次一条都没量到**(比如从没点过会话行、或每次都超时),不是"量到了 0ms"。
-- `hostSampling` 是 1.1 加的可选段(方向 2):**后台低占空比滚动采样**的当前状态。它**默认关**、只在用户打开过那个开关之后才出现 —— 采样本身有开销,所以没有它 = 这个页面这次没开过后台采样,不是"开了但一段都没采到"。键:必有两个布尔 `enabled`(宿主侧此刻是否在采)/ `switchOn`(用户开关的位置;两者不一致说明宿主侧没起来或被租约停了),以及 `mode: 'ambient'`、`phase`、`intervalSeconds` / `segmentSeconds` / `keep`(宿主那一份常量,客户端不复制)、`collected`(宿主内存里留着的段数)/ `total`(累计采到过几段,不因淘汰回退)/ `profilesKept`(本页面真的取回并留在内存里的段数)、`lastAt` / `nextAt`、`skipped` / `yielded` / `aborted`(给手动 / 武装让路与被顶掉的次数 —— 后台是三者里最低的一档,让路是设计)、`stopReason`、`error`、`scope`。**内部字段不冻**(读方需要的是"有没有开"与 `enabled`),随实现增减,不升 `incident.schema`。
+- `missing` 是**结构化对象数组**,每项 `{ code, category, detail }`:枚举与前缀表见 §5。**缺键 != 没有缺口**:老包没有 `missing` 就是"这份没写",不许读成"齐了"。
+- `diagnosis` 是 `{ verdict, owner, candidates, noteText }`,与 `summary.md` 的判定 / 假设 / 备注**同源**(由 `diagnosisOf()` 一处产出),`noteText` 遵守同一条 `dropFreeText` 脱敏规则。
+- `evidence`(§3.2.1)集中放可选证据附件:`context` 只保留核心事实与口径。**v4 把 `hostCpuProfile` / `recorder` / `armed` / `history` / `openCost` / `hostSampling` / `timeline` 从原位置搬进 `evidence{}`**,并新增 `evidence.capabilities`(与 `manifest.capabilities` 同一份,单份 incident.json 也能自证采集档位)。
+- `evidence.history`(schema 4 起从 context 搬来) 是 30 天趋势的日聚合(方向 5,1.1 之后):**每天一条,不存原始帧**,只保留最近 30 个日历日;`rows[]` 每项给 `day` / `activeMinutes` / `frames` / `p50Ms` / `p99Ms` / `worstMs` / `streamingSeconds` / `idleSeconds` / `incidents`,`daysWithData` 是其中真有样本的天数。**p50 / p99 由固定直方图桶估出、报的是桶的上沿**(例如 p99 落在 100–200ms 档就报 200ms),所以它是**粗参照,不是回归判定**;样本少或场景混杂的日子不能直接比。老包没有这一栏 = 没写,不是"没有卡顿"。它**不改变** `summary` / `baseline` 的语义,也不占事故留存那份 3MiB 配额(本地键 `dsh-perf-hud:history:v1`)。
+- `evidence.armed`(schema 4 起从 context 搬来) 是 1.1 加的可选段:导出时刻「武装窗口」的状态(窗口秒数 / 段长 / 宿主段数 / 是否还开着 / 还原原因 / 宿主错误原文),以及这条事故是否在窗口里采的。**只在开过窗口、或这条事故带 `incident.env.armed` 时出现**;没有它 = 这个页面这次没武装过,不是"武装了但没采到"。形状见 §3.8。
+- `evidence.openCost`(schema 4 起从 context 搬来) 是 1.1 加的可选段:页面里量到过「打开 / 切换会话」耗时才有,形状见 §3.9。**没有它 = 这个页面这次一条都没量到**(比如从没点过会话行、或每次都超时),不是"量到了 0ms"。
+- `evidence.hostSampling`(schema 4 起从 context 搬来) 是 1.1 加的可选段(方向 2):**后台低占空比滚动采样**的当前状态。它**默认关**、只在用户打开过那个开关之后才出现 —— 采样本身有开销,所以没有它 = 这个页面这次没开过后台采样,不是"开了但一段都没采到"。键:必有两个布尔 `enabled`(宿主侧此刻是否在采)/ `switchOn`(用户开关的位置;两者不一致说明宿主侧没起来或被租约停了),以及 `mode: 'ambient'`、`phase`、`intervalSeconds` / `segmentSeconds` / `keep`(宿主那一份常量,客户端不复制)、`collected`(宿主内存里留着的段数)/ `total`(累计采到过几段,不因淘汰回退)/ `profilesKept`(本页面真的取回并留在内存里的段数)、`lastAt` / `nextAt`、`skipped` / `yielded` / `aborted`(给手动 / 武装让路与被顶掉的次数 —— 后台是三者里最低的一档,让路是设计)、`stopReason`、`error`、`scope`。**内部字段不冻**(读方需要的是"有没有开"与 `enabled`),随实现增减,不升 `incident.schema`。
 - `thresholds` / `tally` / `watch` 的内部字段不冻(没有读方依赖它们的全部键):`thresholds` 的 `triggerMs` / `gapMs` / `preMs` / `postMs` / `keep` / `dailyDays` / `recent` / `keepMax` / `reactionMs` 与 `tally` 的 `detected` / `triggered` / `captured` / `coalesced` / `kept` / `lost` 是读方会用到的那些;其余随实现增减。
+
+### 3.2.1 `evidence`(可选证据附件,schema 4 新增)
+
+```schema evidence v4 required
+scope
+capabilities
+recorder
+history
+hostCpuProfile
+```
+
+```schema evidence v4 optional
+armed
+hostSampling
+openCost
+timeline
+```
+
+"核心事实在 `context` / `incident`,附件在 `evidence`":`scope` 写明这一层各自的时间基准 —— 除 `timeline` 与事故窗口对齐之外,`recorder` / `hostCpuProfile` / `armed` / `hostSampling` / `openCost` / `history` 都是**导出时刻**的读数,别和 `incident.frames` / `incident.summary` 相加或互相印证。`capabilities` 与 `manifest.capabilities` 是同一对象(见 §4),让只拿到单份 `incident.json` 的读方也能看到采集档位。
+
+- `recorder` = `selfStats()`(`p99` / `max` / `samples` / `phases`),与 `capabilities.selfCost` 同一份读数。
+- `history` / `hostCpuProfile` / `armed` / `hostSampling` / `openCost` 的口径与原来 `context` 下同名段完全一致(见 §3.2 与 §3.8 / §3.9 的原文)。
+- `timeline` 与原来 `incident.timeline`(§3.7)的形状与取段规则完全一致,只是位置从 `incident.timeline` 移到 `evidence.timeline`;一条都不重叠时键不出现。
 
 ### 3.3 `incident`(事故对象)
 
-```schema incident v3 required
+```schema incident v4 required
 id
 cause
 note
@@ -194,23 +211,22 @@ host
 env
 ```
 
-```schema incident v3 optional
+```schema incident v4 optional
 integrity
 tier
 day
 restored
 noteDropped
-timeline
 ```
 
 - `integrity` 是 v3 才有的;没有它 = **不知道采全没有**,不是"采全了"。
 - `tier` / `day` 在留存时填;`restored` 表示这条是刷新后读回来的;`noteDropped` 只在"给 AI"的那条导出路径上出现(`note` 被置空时标 `true`)。
-- `timeline` 是 **1.0 / A4 新增的可选数组**:只有"最近一次宿主 CPU 采样"与这条事故的窗口有交集时才出现(没有就是没采到同一段时间,不是空数组)。它是**宿主 + 客户端同一时间轴**,不是新的一份帧数据 —— 形状见 §3.7。
+- `timeline` 自 schema 4 起搬到 `evidence.timeline`(§3.2.1 / §3.7);它是**宿主 + 客户端同一时间轴**,不是新的一份帧数据。
 - `severity` 是 `round1` 过的毫秒数;`at` 是 ISO 字符串,`atPerfMs` 是 perf 毫秒 —— 两者靠 `env.perfOrigin` 换算。
 
 ### 3.4 `window` / `integrity` / `env` / `host`
 
-```schema window v3 required
+```schema window v4 required
 fromMs
 toMs
 preMs
@@ -219,7 +235,7 @@ from
 to
 ```
 
-```schema integrity v3 required
+```schema integrity v4 required
 captureComplete
 loafDropped
 longTaskDropped
@@ -228,7 +244,7 @@ longTaskKept
 reasons
 ```
 
-```schema env v3 required
+```schema env v4 required
 domNodes
 heapUsedBytes
 instrumented
@@ -242,11 +258,11 @@ hardwareConcurrency
 visibility
 ```
 
-```schema env v3 optional
+```schema env v4 optional
 armed
 ```
 
-```schema host v3 required
+```schema host v4 required
 at
 snapshotAgeMs
 eventLoop
@@ -258,7 +274,7 @@ eventLoop
 
 ### 3.5 `summary`
 
-```schema summary v3 required
+```schema summary v4 required
 worstFrameMs
 worstFrameAt
 frames
@@ -276,7 +292,7 @@ streaming
 visibility
 ```
 
-```schema summary v3 optional
+```schema summary v4 optional
 p50
 p90
 p99
@@ -328,7 +344,7 @@ budgetMisses
 | `urls[]` | — | 纯字符串数组(脚本 URL 表) |
 | `baseline` | `p50` `p90` `p99` `max` `worstMs` `frames` … | 帧环**除本窗口之外**的分布;整段可为 `null` |
 
-### 3.7 `incident.timeline[]`(可选,1.0 / A4)
+### 3.7 `evidence.timeline[]`(可选,1.0 / A4;schema 4 从 `incident.timeline` 搬来)
 
 一个宿主 CPU profile 一段(当前实现最多一段)。键名与口径:
 
@@ -350,10 +366,10 @@ budgetMisses
 
 读法:先看 `share.hostPct` 回答"最差这一帧宿主占多少",再看 `host.samples[]` / `frames[]` 自己复核(两段原始序列都在);`share.pagePct` 只能读成"不是宿主",不能读成"页面 JS 全忙"。对齐靠宿主 `Date.now()` 与页面 `performance.timeOrigin`:同一台机器上是同一时钟;跨机器访问时两侧系统时钟偏差不在这条公式里,不承诺 ≤1 帧。完整口径见 [reading-panel](reading-panel.md) 与包内 `context.howToRead`。
 
-### 3.8 `context.armed`(可选,1.1)
+### 3.8 `evidence.armed`(可选,1.1)
 
 ```text
-context.armed = {
+evidence.armed = {
   mode: 'armed-window',
   scope: '…这段读数带着插桩开销,不要和默认档的事故直接比',
   state: 'armed' | 'ended' | 'not-observed',
@@ -368,10 +384,10 @@ context.armed = {
 - `host.segments` 是宿主报告的已完成段数;`profilesKept` 是本页面真的取回并留在内存里的段数 —— 两个数不一样时说明取回没跟上,不是"没采到"。
 - 键名与内部字段 1.1 起稳定,但**不冻**:读方需要的是"有没有这一段"与 `state` / `capturedDuringWindow`;其余随实现增减,不升 `incident.schema`。
 
-### 3.9 `context.openCost`(可选,1.1)
+### 3.9 `evidence.openCost`(可选,1.1)
 
 ```text
-context.openCost = {
+evidence.openCost = {
   note: '…单次读数是粗参照,不是回归证据',
   n, p50, p95,
   last: { ms, chars, warm, at }
@@ -411,18 +427,19 @@ context.openCost = {
 
 **取消路径**(三条,都不记样本,只加内部计数):30s 超时 / 又点了一次会话行(含点回已选中的行)/ HUD 被关。实现上共用一处释放(observer `disconnect` + `cancelAnimationFrame` + `clearTimeout`),所以不会叠出多个观察器。
 
-**它是导出时刻的读数**:与 `context.recorder` 同一条规矩,不属于这条事故的窗口。
+**它是导出时刻的读数**:与 `evidence.recorder` 同一条规矩,不属于这条事故的窗口。
 
 ---
 
-## 4. `capabilities()`(schema 1)
+## 4. `capabilities()`(schema 2)
 
 能力矩阵是"这一层采到了没有"的**唯一事实来源**:`capabilityMissing()`、导出件与面板都读它。
 
 ### 4.1 叶子路径
 
-```schema capabilities v1 required
+```schema capabilities v2 required
 schema
+selfCost
 renderer.frames
 renderer.loaf
 renderer.longTasks
@@ -437,7 +454,7 @@ link.rtt
 link.throughput
 ```
 
-```schema capabilities.unobserved v1 required
+```schema capabilities.unobserved v2 required
 gpu-compositor
 electron-main
 raw-source-lines
@@ -446,6 +463,8 @@ devtools-trace
 ```
 
 **加叶子可以**(新增一条"采到了/没采到"的说明),**删叶子或改 `state` 取值域是契约破坏**。
+
+- `selfCost` 是 `selfStats()` 给的记录器自身开销(`p99` / `max` / `samples` / `phases`),与 `evidence.recorder` 同一份读数:能力矩阵声明"这一档采到了什么",同时声明"测量本身贵不贵"。它与 `evidence.recorder` 一样是**导出时刻**的读数,`samples = 0` 是"还没采到",不是零成本。
 
 ### 4.2 每个叶子的形状
 
@@ -463,21 +482,23 @@ devtools-trace
 
 ---
 
-## 5. `missing:` 前缀
+## 5. `missing[].code` 与 `category`
 
-前缀表**只有一个来源**:[诊断 Skill §2.6](../skills/dsh-perf-diagnosis/SKILL.md) 那张表 —— 它由 `tools/gen-prefix-table.mjs` 从 `capabilityMissing()` 生成(`--check` 进 CI,手改 / 没重跑生成器都会红);分类与读法是人写的判断,前缀集合由代码决定。第二道网是 `tests/logic.mjs` 的双向断言。
+schema 4 起 `context.missing` 是 `{ code, category, detail }` 数组:`category` 五档 `unsupported` / `disabled` / `not-observed` / `structural` / `incomplete`,`code` 对应旧版的 `前缀:`(`summary.md` 仍以 `- code:detail` 呈现,与 `context.missing` 同源)。老包(schema ≤3)的 `prefix:说明` 字符串按冒号前那段查同一张表的 `code` 列,类别按 `category` 一列读;新包读 `item.code`,不要自己 split 冒号。
+
+分类表**只有一个来源**:[诊断 Skill §2.6](../skills/dsh-perf-diagnosis/SKILL.md) 那张表 —— 它由 `tools/gen-prefix-table.mjs` 从 `capabilityMissing()` 生成(`--check` 进 CI,手改 / 没重跑生成器都会红);分类与读法是人写的判断,前缀集合由代码决定。第二道网是 `tests/logic.mjs` 的双向断言。
 
 本文不复述那张表 —— 复述过一份就必然会漂。读方要遵守的只有三条:
 
-1. 前缀是**类别**,不是错误码;
-2. 同一个前缀可能落在不同类别,必须读冒号后的说明;
-3. 新前缀随时可以加(**不升版本**);删 / 改名 = 破坏,除非先有两个 minor 不再生成。
+1. `code` 是类别标识,不是错误码;
+2. 同一个 `code` 可能落在不同 `category`,必须同时读 `category` 与 `detail`;
+3. 新 `code` 随时可以加(**不升版本**);删 / 改名 = 破坏,除非先有两个 minor 不再生成。
 
 ---
 
 ## 6. 四份文件
 
-```schema pack.files v2 required
+```schema pack.files v3 required
 manifest.json
 summary.md
 incident.json
@@ -486,7 +507,7 @@ README.md
 
 - 顺序 = `buildPack()` 的顺序 = `manifest.files` 的顺序(`tests/logic.mjs` 有一条断言钉住)。
 - **读方按名字找文件**:v1 的包里 `manifest.json` 写在第二位。
-- `summary.md` 固定五段(摘要 / 最可能的假设 / 缺失的证据 / 下一步验证 / 元信息),语言跟随页面;`README.md` 只讲这份包是什么、隐私口径。
+- `summary.md` 固定五段(摘要 / 最可能的假设 / 缺失的证据 / 下一步验证 / 元信息),语言跟随页面;它的结论、假设、缺失与 `incident.json` 的 `context.diagnosis` / `context.missing` 由 `diagnosisOf()` 一处产出(同源)。`README.md` 只讲这份包是什么、隐私口径。
 
 ---
 
@@ -517,6 +538,8 @@ README.md
 | incident `schema: 1` → `2` | 脚本 URL 从每条脚本里抽成 `incident.urls` + `scripts[].u` |
 | incident `schema: 2` → `3` | 加 `incident.integrity`(窗口完整性:到底采全没有) |
 | manifest `schemaVersion: 1` → `2` | 加 `manifest.complete` 与 `manifest.incident.integrity`(都来自上面那条) |
+| manifest `schemaVersion: 2` → `3` / incident `schema: 3` → `4` / capabilities `schema: 1` → `2` | `context.missing` 改结构化 `{code, category, detail}`;新增 `context.diagnosis` 与 `capabilities.selfCost`;可选证据附件统一进 `evidence{}`(`incident.timeline` 移到 `evidence.timeline`),summary.md 与 incident.json 同源 |
+| 旧读方遇到不认识的版本 | 说明差异,按 §7.2 只读自己认得的键 |
 | 不升版本的加字段 | `context.hostCpuProfile` / `context.recorder`(0.9.x)、`summary.worstFrameJs` 一类的派生读数、`incident.timeline`(1.0 / A4)、`frames[].gapReason` + `summary.visibleFreezeMs/visibleFreezeFrames/refreshHz/budgetMisses`(1.0 之后)、`context.history`(30 天日聚合)、`context.armed` 与 `context.openCost`(1.1)、`timeline[].mode` + `context.hostSampling`(1.1,方向 2 后台宿主采样)—— 都是**可选**,老包里没有照样读 |
 | 不升版本的删字段 | `manifest.dshVersion`(0.9.0)—— **违反本节规则的那一条**,已记进 [REVIEW](../REVIEW.md) §2;以后不许再这样 |
 
@@ -530,7 +553,8 @@ README.md
 | **文档里的每个键都真的有出产方**,`required` 与 `optional` 都算(样本并集 == required ∪ optional;16 个块逐块核) | `tests/logic.mjs`「契约冻结:文档 optional 键也有出产方…」 | 文档多写一个代码永不产出的键(以前只有单向:代码 → 文档) |
 | `buildPack()` 的四份文件顺序 == `manifest.files` == §6 | `tests/logic.mjs`「诊断包:manifest 里描述的 files 顺序…」 | 顺序不一致(读方按下标就会读错) |
 | 包内三个版本号 == §0 表里的版本 | `tests/logic.mjs`「契约冻结:包内版本号与清单同步…」 | 升了 `PACK_SCHEMA_VERSION` 却没改清单 |
-| 上一版(`manifest` v1 / `incident` v2)的包仍能读出摘要与能力矩阵 | `tests/compat.mjs` | 老包被新读方弄坏 |
+| `evidence{}` 与 `context.diagnosis` 也按文档清单核出产方 | `tests/logic.mjs`「契约冻结:文档 optional 键也有出产方…」 | 文档写了代码永不产出的附件键 |
+| 上一版(`manifest` v1 / `incident` v2)以及 0.9.0 真包(`manifest` v2 / `incident` v3)仍能读出摘要与能力矩阵 | `tests/compat.mjs` | 老包被新读方弄坏 |
 | 缺一个必需键 → 读方必须拒绝,并点名缺的是哪个 | `tests/compat.mjs` | "少了一半还静默通过" |
 
 改这份文件之后跑:`npm test`(含 `compat`)、`npm run docs:check`。

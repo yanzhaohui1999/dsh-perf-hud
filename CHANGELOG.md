@@ -2,6 +2,45 @@
 
 本项目遵循 [Conventional Commits](https://www.conventionalcommits.org/),版本号遵循 SemVer。
 
+## [2.0.0] - 2026-12-27
+
+### 破坏性变更
+
+- **诊断包 schema 升级(major)**:`manifest.schemaVersion` 2→3、`incident.schema` 3→4、`capabilities.schema` 1→2。
+  - `context.missing` 由 `前缀:说明` 自由字符串改为结构化 `{ code, category, detail }`(`category` 五档枚举),
+    消除人读与机器读共用一条管道导致的前缀漂移;诊断 Skill §2.6 的分类表由 `tools/gen-prefix-table.mjs`
+    从 `gap()` 调用点生成并双向核对。
+  - 可选证据附件(`capabilities` / `recorder` / `history` / `hostCpuProfile` / `armed` / `hostSampling` /
+    `openCost` / `timeline`)集中进 `evidence{}`,`context` 与 `incident` 只保留核心事实;
+    `evidence.capabilities` 与 `manifest.capabilities` 同源,单份 `incident.json` 也能自证采集档位。
+  - 新增 `context.diagnosis`,`summary.md` 与 `incident.json` 由 `diagnosisOf()` 单次计算同源产出,
+    备注脱敏(`dropFreeText`)逐字一致;`capabilities.selfCost` 与 `evidence.recorder` 同源。
+  - 旧包(schema ≤3)由 `tests/compat.mjs` 与 `tools/inspect-incident.mjs` 继续兼容读取。
+- **DSH 兼容上界**:`engines.dsh` 与三个 `@deepseek-ai/dsh-*` peer 由 `<0.4.0-0` 扩到 `<0.5.0-0`,
+  兼容矩阵加 `0.4.0-rc.1`(隔离 profile 五个真页面验收器全绿);0.4.0 的 `std:timer` / `ctx.agents.create()`
+  / Cordis `:` 关联键等破坏性变更均不触及本插件。
+
+### 重构
+
+- 浏览器半由主文件 + 10 个包内分片组成(零构建):新增 `client.state.js`(状态四片单一真源)、
+  `client.state-machine.js`(28 个纯状态机)、`client.probe.js`(DOM/fiber 插桩)、`client.host.js`(宿主链路/采样),
+  依赖经五个服务对象(`collect` / `attribute` / `host` / `storage` / `view`)收敛;
+  `apply()` 串行等 `state → state-machine` 再并行其余分片,`PerfHudGate` 等 `restore()` 完成再渲染。
+- 测试去文本化:状态守卫改读真对象键集合,八个分片工厂解构键与调用点传参双向核对,
+  state-machine 调用面守卫、乱序装载与 schema 4 契约断言补齐;CI / release 的 `node --check` 覆盖全部 `client.*.js`。
+
+### 修复
+
+- 武装窗口 `frame()` 漏 `armedTickDue` 包装导致 `ReferenceError`、懒加载 `client.tools.js` 漏传 8 个依赖且不返回
+  `toolsApi`、并行装载分片时 `state`/`machinesApi` 快照竞态,均已修复并补强守卫。
+- 文档与注释的 schema 4 路径同步;旧路径负向断言改读 `evidence{}`。
+
+### 测试
+
+- 离线断言 **954** 条(attribution 11 / logic 815 / host 100 / compat 19 / replay 9)+ 离线渲染冒烟 + 回放站全绿;
+  DSH 0.3.0-rc.4 与 0.4.0-rc.1 隔离 profile 真页面五个验收器全绿。
+  验收档案见 [2026-12-27-dsh-0.4-v1-acceptance.md](docs/plans/2026-12-27-dsh-0.4-v1-acceptance.md)。
+
 ## [1.1.1] - 2026-12-14
 
 ### 修复
